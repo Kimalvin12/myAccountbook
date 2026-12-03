@@ -770,6 +770,11 @@ export default function App() {
       );
       const data = await res.json();
       if (res.ok && data.candidates?.[0]?.content?.parts?.[0]?.text) {
+        const resolvedModel = data.modelVersion || modelName;
+        setAiModelName(resolvedModel);
+        try {
+          localStorage.setItem('lastAiModelName', resolvedModel);
+        } catch (e) {}
         return data.candidates[0].content.parts[0].text;
       }
       throw new Error(data.error?.message || `HTTP ${res.status}`);
@@ -837,6 +842,9 @@ export default function App() {
 
   // --- 실시간 Gemini AI 분석 리포트 호출 ---
   const [aiReport, setAiReport] = useState(() => localStorage.getItem('lastAiReport') || '');
+  const [aiModelName, setAiModelName] = useState(
+    () => localStorage.getItem('lastAiModelName') || 'gemini-flash-lite-latest'
+  );
   const [isAiLoading, setIsAiLoading] = useState(false);
 
   const fetchAiReport = async () => {
@@ -4655,13 +4663,20 @@ ${bulkSmsText.trim()}
 
                 {/* 4) AI 소비 심층 분석 (최신 공식 Gemini 2.5 Flash 연동) */}
                 <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3">
-                  <div className="flex justify-between items-center">
-                    <span className="text-sm font-black text-[#191F28] flex items-center gap-2">
-                      <span className="w-6 h-6 rounded-lg bg-slate-900 text-emerald-400 flex items-center justify-center">
+                  <div className="flex justify-between items-center gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="w-6 h-6 rounded-lg bg-slate-900 text-emerald-400 flex items-center justify-center shrink-0">
                         <Sparkles size={13} />
                       </span>
-                      AI 부부 자산·목표 브리핑
-                    </span>
+                      <div className="flex flex-col">
+                        <span className="text-sm font-black text-[#191F28] leading-tight">
+                          AI 부부 자산·목표 브리핑
+                        </span>
+                        <span className="text-[10px] text-slate-400 font-semibold leading-tight mt-0.5">
+                          {aiModelName}
+                        </span>
+                      </div>
+                    </div>
                     <button
                       onClick={fetchAiReport}
                       disabled={isAiLoading}
