@@ -847,29 +847,77 @@ export default function App() {
     }
     setIsAiLoading(true);
     try {
-      const topCat = categoryBreakdown[0] ? categoryBreakdown[0].cat : '식비';
-      const topCatAmt = categoryBreakdown[0] ? categoryBreakdown[0].amt : 0;
-      const saving10Pct = Math.round((topCatAmt * 0.1) / 10000);
+      const remainingToTarget = Math.max(0, targetAsset - netWorth);
+      const achievedPct = targetAsset > 0 ? ((netWorth / targetAsset) * 100).toFixed(1) : '0.0';
+      const etaText =
+        goalProjection.estimatedMonths === 0
+          ? '목표 달성 완료'
+          : goalProjection.estimatedMonths !== null
+          ? `약 ${Math.floor(goalProjection.estimatedMonths / 12)}년 ${
+              goalProjection.estimatedMonths % 12
+            }개월 (총 ${goalProjection.estimatedMonths}개월)`
+          : '산출 불가';
 
-      const prompt = `우리 부부의 ${currentYear}년 ${currentMonth}월 가계부 재무 현황 데이터입니다:
-- 총수입: ${reportIncome.toLocaleString()}원
-- 순수 생활지출(카드대금 제외): ${reportExpense.toLocaleString()}원
-- 카드대금(지출 분리완료): ${totalTransfer.toLocaleString()}원
-- 부부 저축률: ${savingsRate.toFixed(1)}%
-- 총 순자산: ${Math.round(netWorth / 10000).toLocaleString()}만원
-- 금융자산(주식·ETF) 전월비 평가손익: ${stockMonthDiff >= 0 ? '+' : ''}${Math.round(stockMonthDiff / 10000).toLocaleString()}만원 (${stockMonthDiffRate.toFixed(1)}%)
-- 이번 달 최다 지출 항목: ${topCat} (${topCatAmt.toLocaleString()}원)
+      const topStocksSummary = [...stocks]
+        .map((s) => {
+          const curP = s.currentPrice || s.avgPrice || 0;
+          const evalAmt = (s.shares || 0) * curP;
+          const costAmt = (s.shares || 0) * (s.avgPrice || curP);
+          const profitPct = costAmt > 0 ? (((evalAmt - costAmt) / costAmt) * 100).toFixed(1) : '0.0';
+          return `${s.name} ${Math.round(evalAmt / 10000).toLocaleString()}만원(${Number(profitPct) >= 0 ? '+' : ''}${profitPct}%)`;
+        })
+        .sort((a, b) => b.length - a.length)
+        .slice(0, 5)
+        .join(', ');
 
-[작성 지침 - 절대 준수]
-1. 가벼운 농담, 과도한 감탄사/이모지, 불필요한 서론·인사말은 일체 작성하지 마세요.
-2. 품격 있고 신뢰감 넘치는 금융 PB 전문가의 단정하고 명쾌한 어조를 유지하세요.
-3. 반드시 아래의 4개 불릿 구조로만 간결하게 작성하세요:
+      const loanSummary =
+        loans.length > 0
+          ? loans
+              .map(
+                (l) =>
+                  `${l.name} ${Math.round((l.amount || 0) / 10000).toLocaleString()}만원(금리 ${
+                    l.rate || 0
+                  }%, 월이자 약 ${Math.round(
+                    ((l.amount || 0) * ((l.rate || 0) / 100)) / 12
+                  ).toLocaleString()}원)`
+              )
+              .join(', ')
+          : '대출 없음';
 
-💡 [AI 부부 자산관리 진단]
-• 부부 저축률 진단: 이번 달 저축률(${savingsRate.toFixed(1)}%)에 대한 객관적 재무 건전성 평가 (1~2줄)
-• 카드대금 분리 검증: 카드대금(${totalTransfer.toLocaleString()}원)을 생활비에서 분리하여 순수 생활비(${reportExpense.toLocaleString()}원)가 중복 없이 정확히 집계되었음을 확인 (1줄)
-• 순자산 및 투자 평가: 순자산 성장 흐름과 금융자산 변동(${stockMonthDiff >= 0 ? '+' : ''}${Math.round(stockMonthDiff / 10000).toLocaleString()}만원)에 따른 자산 증식 진단 (1줄)
-• 핀셋 절약 제안: ${topCat} 지출을 전월 대비 10%만 절감할 경우 매월 약 ${saving10Pct}만원의 투자 자금을 추가 확보할 수 있다는 구체적 조언 (1줄)`;
+      const prompt = `우리 부부(30대 맞벌이)의 ${currentYear}년 ${currentMonth}월 실제 자산·현금흐름 데이터입니다. 아래 실제 숫자를 100% 그대로 근거로 삼아 현실적이고 날카로운 자산관리 브리핑을 작성해 주세요.
+
+[1. 목표 자산 & 현재 위치]
+- 목표 자산: ${Math.round(targetAsset / 10000).toLocaleString()}만원
+- 현재 순자산: ${Math.round(netWorth / 10000).toLocaleString()}만원 (달성률 ${achievedPct}%)
+- 목표까지 남은 금액: ${Math.round(remainingToTarget / 10000).toLocaleString()}만원
+- 현재 현금흐름 페이스 기준 예상 소요 기간: ${etaText}
+
+[2. 매월 실제 쌓이는 자산 증식력]
+- 월 정기 저축·투자 + 여유금(기본): ${Math.round(goalProjection.baseMonthlySave / 10000).toLocaleString()}만원 (${goalProjection.baseSourceLabel})
+- 올해 대출 원금 상환 월평균: ${Math.round(goalProjection.monthlyLoanRepayAvg / 10000).toLocaleString()}만원 (올해 누적 ${Math.round(goalProjection.yearLoanRepayTotal / 10000).toLocaleString()}만원)
+- 성과급·야근수당 등 추가수입 월평균: ${Math.round(goalProjection.monthlyExtraAvg / 10000).toLocaleString()}만원
+- 합산 월 자산 증식 속도: 약 ${Math.round(goalProjection.totalMonthlyGrowth / 10000).toLocaleString()}만원/월
+- 월급 배분 후 남편 추가 투자·상환 여유금: ${paycheckSummary.husbandLeftover.toLocaleString()}원/월
+
+[3. 자산시장(주식·ETF) 실시간 현황]
+- 주식·ETF 총 평가액: ${Math.round(totalStockEval / 10000).toLocaleString()}만원
+- 지난달 대비 평가손익: ${stockMonthDiff >= 0 ? '+' : ''}${Math.round(stockMonthDiff / 10000).toLocaleString()}만원 (${stockMonthDiffRate >= 0 ? '+' : ''}${stockMonthDiffRate.toFixed(1)}%)
+- 주요 보유 종목: ${topStocksSummary || '등록된 종목 없음'}
+
+[4. 대출 & 이번 달 생활비 잔여분]
+- 보유 대출: ${loanSummary}
+- 이번 달 가용 생활비: ${dailyBudgetInfo.effectiveBudget.toLocaleString()}원 (사용 ${dailyBudgetInfo.spent.toLocaleString()}원 / 잔액 ${dailyBudgetInfo.remain.toLocaleString()}원 / 투자·상환 전환 ${dailyBudgetInfo.transferredToInvest.toLocaleString()}원)
+
+[작성 규칙 - 반드시 준수]
+1. "식비 10% 아끼세요", "카드대금 분리 확인", "꾸준히 모으세요" 같은 뻔하고 교과서적인 절약 훈계는 절대 쓰지 마세요.
+2. 불필요한 인사말, 과장된 감탄사/이모지 없이 현실주의 재무 파트너처럼 담백하고 구체적인 숫자로만 말하세요.
+3. 반드시 아래 4개 항목 구조로 각 2줄 이내로 핵심만 작성하세요:
+
+📊 [${currentMonth}월 부부 자산 · 목표 브리핑]
+• 목표까지 남은 여정: 현재 순자산·월 자산 증식력(저축+대출상환+추가수입)을 합산했을 때 목표까지 앞으로 얼마나 더 일하면 도달하는지, 그리고 성과급·추가상환이 들어올 때 단축 효과를 구체적 숫자로 진단
+• 자산시장(주식·ETF) 영향: 이번 달 전월비 평가손익(${stockMonthDiff >= 0 ? '+' : ''}${Math.round(stockMonthDiff / 10000).toLocaleString()}만원)이 목표 도달 페이스에 미친 실제 영향과 보유 포트폴리오 한 줄 점검
+• 대출 상환 vs 투자 배분: 현재 대출 금리·월 이자 부담과 여유금·성과급을 고려해, 추가 자금을 대출 원금 상환(확정 이자 절감)과 ETF 투자 중 어디에 어떤 비중으로 넣는 게 유리한지 판단
+• 이번 달 실행 액션: 이번 달 실제 남은 생활비(${dailyBudgetInfo.remain.toLocaleString()}원)·여유금·추가수입 기준으로 지금 바로 실행할 구체적 액션 1~2가지`;
 
       const text = await callGeminiText(prompt, false);
       setAiReport(text);
@@ -4612,14 +4660,14 @@ ${bulkSmsText.trim()}
                       <span className="w-6 h-6 rounded-lg bg-slate-900 text-emerald-400 flex items-center justify-center">
                         <Sparkles size={13} />
                       </span>
-                      AI 소비 심층 진단
+                      AI 부부 자산·목표 브리핑
                     </span>
                     <button
                       onClick={fetchAiReport}
                       disabled={isAiLoading}
                       className="px-3 py-1.5 bg-[#191F28] text-white hover:bg-slate-800 active:scale-[0.98] transition rounded-xl text-[11px] font-bold disabled:opacity-50"
                     >
-                      {isAiLoading ? '분석 중...' : '실시간 AI 분석'}
+                      {isAiLoading ? '분석 중...' : '실시간 AI 브리핑'}
                     </button>
                   </div>
                   {!getGeminiApiKey() && (
@@ -4644,8 +4692,8 @@ ${bulkSmsText.trim()}
                     </div>
                   ) : (
                     <p className="text-xs text-slate-500 leading-relaxed font-medium bg-[#F8FAFC] p-3.5 rounded-2xl">
-                      현재 <b className="text-[#191F28]">{categoryBreakdown[0]?.cat || '식비'}</b> 비중이 전체 지출의{' '}
-                      <b className="text-[#191F28]">{categoryBreakdown[0]?.pct || 0}%</b>로 가장 높습니다. 위 버튼을 누르면 실제 가계부 수치를 바탕으로 맞춤 진단을 생성합니다.
+                      매월 저축·투자, 대출 상환, 성과급·추가수입과 실시간 주식 평가손익을 모두 반영해{' '}
+                      <b className="text-[#191F28]">목표 자산까지 남은 기간과 배분 전략</b>을 브리핑해 드립니다.
                     </p>
                   )}
                 </div>
