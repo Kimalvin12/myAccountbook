@@ -858,6 +858,133 @@ export default function App() {
   const [aiFollowUpInput, setAiFollowUpInput] = useState('');
   const [isAiFollowUpLoading, setIsAiFollowUpLoading] = useState(false);
 
+  // AI가 우리 집 가계부·자산·월급루틴 전체를 실시간으로 읽을 수 있도록 통합 스냅샷 생성
+  const buildFullFinancialContext = () => {
+    const remainingToTarget = Math.max(0, targetAsset - netWorth);
+    const achievedPct = targetAsset > 0 ? ((netWorth / targetAsset) * 100).toFixed(1) : '0.0';
+    const etaText =
+      goalProjection.estimatedMonths === 0
+        ? '목표 달성 완료'
+        : goalProjection.estimatedMonths !== null
+        ? `약 ${Math.floor(goalProjection.estimatedMonths / 12)}년 ${
+            goalProjection.estimatedMonths % 12
+          }개월 (총 ${goalProjection.estimatedMonths}개월)`
+        : '산출 불가';
+
+    const accountsDetail =
+      accounts.length > 0
+        ? accounts
+            .map(
+              (a) =>
+                `[${a.owner}] ${a.bank} ${a.name}: ${Number(a.balance || 0).toLocaleString()}원${
+                  a.rate ? ` (금리 ${a.rate}%)` : ''
+                }`
+            )
+            .join('\n  - ')
+        : '없음';
+
+    const reDetail =
+      realEstates.length > 0
+        ? realEstates
+            .map(
+              (r) =>
+                `[${r.owner}] ${r.name}: ${Number(r.amount || 0).toLocaleString()}원`
+            )
+            .join('\n  - ')
+        : '없음';
+
+    const loansDetail =
+      loans.length > 0
+        ? loans
+            .map((l) => {
+              const monthlyInt = Math.round(((l.amount || 0) * ((l.rate || 0) / 100)) / 12);
+              return `[${l.owner}] ${l.name}: 잔액 ${Number(l.amount || 0).toLocaleString()}원 (연 ${
+                l.rate || 0
+              }%, 월이자 약 ${monthlyInt.toLocaleString()}원)`;
+            })
+            .join('\n  - ')
+        : '없음';
+
+    const stocksDetail =
+      stocks.length > 0
+        ? stocks
+            .map((s) => {
+              const curP = s.currentPrice || s.avgPrice || 0;
+              const evalAmt = (s.shares || 0) * curP;
+              const costAmt = (s.shares || 0) * (s.avgPrice || curP);
+              const totalPct =
+                costAmt > 0 ? (((evalAmt - costAmt) / costAmt) * 100).toFixed(1) : '0.0';
+              const prevP = getStockPrevPrice(s);
+              const momAmt = prevP ? (curP - prevP) * (s.shares || 0) : null;
+              return `[${s.owner}] ${s.name}: ${s.shares}주 · 평가 ${evalAmt.toLocaleString()}원 (총수익 ${
+                Number(totalPct) >= 0 ? '+' : ''
+              }${totalPct}%${
+                momAmt !== null
+                  ? `, 전월비 ${momAmt >= 0 ? '+' : ''}${Math.round(momAmt / 10000).toLocaleString()}만원`
+                  : ''
+              })`;
+            })
+            .join('\n  - ')
+        : '없음';
+
+    const routineDetail =
+      fixedExpenses.length > 0
+        ? fixedExpenses
+            .map((fx) => {
+              const amt = getEffectiveFixedAmount(fx);
+              return `[${fx.owner}/${fx.kind || '고정지출'}] ${fx.name}: ${amt.toLocaleString()}원 (${
+                fx.accountTag || '-'
+              }, ${fx.payType || '통장이체'})`;
+            })
+            .join('\n  - ')
+        : '미등록';
+
+    const catDetail =
+      categoryBreakdown.length > 0
+        ? categoryBreakdown
+            .slice(0, 6)
+            .map((c) => `${c.cat} ${c.amt.toLocaleString()}원(${c.pct}%)`)
+            .join(', ')
+        : '기록 없음';
+
+    const monthLoanRepay = monthlyTxs
+      .filter((t) => t.type === '대출상환')
+      .reduce((a, b) => a + b.amount, 0);
+    const monthSaveInvest = monthlyTxs
+      .filter((t) => t.type === '저축/투자')
+      .reduce((a, b) => a + b.amount, 0);
+
+    return `[기준 시점: ${currentYear}년 ${currentMonth}월]
+1. 목표 및 순자산 요약
+  - 목표 자산: ${targetAsset.toLocaleString()}원 / 현재 순자산: ${netWorth.toLocaleString()}원 (달성률 ${achievedPct}%, 남은 금액 ${remainingToTarget.toLocaleString()}원)
+  - 자산 구성: 현금·예적금 ${totalCash.toLocaleString()}원 + 부동산·보증금 ${totalRealEstate.toLocaleString()}원 + 주식·ETF ${totalStockEval.toLocaleString()}원 - 대출 ${totalLoanAmt.toLocaleString()}원
+  - 현재 현금흐름 페이스 기준 목표 도달 예상: ${etaText} (월 증식력 약 ${goalProjection.totalMonthlyGrowth.toLocaleString()}원 = 기본저축·투자 ${goalProjection.baseMonthlySave.toLocaleString()}원 + 대출상환 월평균 ${goalProjection.monthlyLoanRepayAvg.toLocaleString()}원 + 성과급/추가수입 월평균 ${goalProjection.monthlyExtraAvg.toLocaleString()}원)
+
+2. 부부 월급 루틴 및 고정 현금흐름 (매월 ${paycheckPlan.payday || 21}일 기준)
+  - 고정 월급: 아내 ${paycheckSummary.wifeWon.toLocaleString()}원 / 남편 ${paycheckSummary.husbandWon.toLocaleString()}원 (합계 ${paycheckSummary.totalIncome.toLocaleString()}원)
+  - 아내 월 배분: 고정지출 ${paycheckSummary.wooriTotal.toLocaleString()}원, 적금 ${paycheckSummary.wifeSavings.toLocaleString()}원, ETF·투자 ${paycheckSummary.wifeInvest.toLocaleString()}원
+  - 남편 월 배분: 고정지출 ${paycheckSummary.tossTotal.toLocaleString()}원, 목적적립 ${paycheckSummary.kakaoPurpose.toLocaleString()}원, 모임 생활비 ${paycheckSummary.livingBudget.toLocaleString()}원, 적금 ${paycheckSummary.husbandSavings.toLocaleString()}원, 추가 투자·상환 여유금 ${paycheckSummary.husbandLeftover.toLocaleString()}원
+  - 세부 항목 전체:
+  - ${routineDetail}
+
+3. 예적금 · 통장 전체
+  - ${accountsDetail}
+
+4. 부동산 · 보증금 전체
+  - ${reDetail}
+
+5. 대출 전체
+  - ${loansDetail}
+
+6. 주식 · ETF 보유 종목 전체 (총 전월비 ${stockMonthDiff >= 0 ? '+' : ''}${stockMonthDiff.toLocaleString()}원, ${stockMonthDiffRate >= 0 ? '+' : ''}${stockMonthDiffRate.toFixed(1)}%)
+  - ${stocksDetail}
+
+7. ${currentMonth}월 실제 가계부 실적
+  - 수입: ${reportIncome.toLocaleString()}원 / 소비지출: ${reportExpense.toLocaleString()}원 / 저축·투자 기록: ${monthSaveInvest.toLocaleString()}원 / 대출상환 기록: ${monthLoanRepay.toLocaleString()}원
+  - 가용 생활비: ${dailyBudgetInfo.effectiveBudget.toLocaleString()}원 (기본 ${dailyBudgetInfo.baseBudget.toLocaleString()}원 + 전월이월 ${dailyBudgetInfo.prevMonthRollover.toLocaleString()}원) 중 사용 ${dailyBudgetInfo.spent.toLocaleString()}원, 투자·상환 전환 ${dailyBudgetInfo.transferredToInvest.toLocaleString()}원, 잔액 ${dailyBudgetInfo.remain.toLocaleString()}원
+  - 지출 카테고리 상위: ${catDetail}`;
+  };
+
   const fetchAiReport = async () => {
     const apiKey = getGeminiApiKey();
     if (!apiKey) {
@@ -866,77 +993,16 @@ export default function App() {
     }
     setIsAiLoading(true);
     try {
-      const remainingToTarget = Math.max(0, targetAsset - netWorth);
-      const achievedPct = targetAsset > 0 ? ((netWorth / targetAsset) * 100).toFixed(1) : '0.0';
-      const etaText =
-        goalProjection.estimatedMonths === 0
-          ? '목표 달성 완료'
-          : goalProjection.estimatedMonths !== null
-          ? `약 ${Math.floor(goalProjection.estimatedMonths / 12)}년 ${
-              goalProjection.estimatedMonths % 12
-            }개월 (총 ${goalProjection.estimatedMonths}개월)`
-          : '산출 불가';
+      const fullContext = buildFullFinancialContext();
+      const prompt = `당신은 우리 부부(30대 맞벌이)의 현실적인 재무 파트너입니다. 아래는 우리 집 가계부의 실시간 전체 데이터(통장·보증금·대출·주식 전 종목·부부 월급 루틴 세부 항목·이번 달 실적)입니다.
 
-      const topStocksSummary = [...stocks]
-        .map((s) => {
-          const curP = s.currentPrice || s.avgPrice || 0;
-          const evalAmt = (s.shares || 0) * curP;
-          const costAmt = (s.shares || 0) * (s.avgPrice || curP);
-          const profitPct = costAmt > 0 ? (((evalAmt - costAmt) / costAmt) * 100).toFixed(1) : '0.0';
-          return `${s.name} ${Math.round(evalAmt / 10000).toLocaleString()}만원(${Number(profitPct) >= 0 ? '+' : ''}${profitPct}%)`;
-        })
-        .sort((a, b) => b.length - a.length)
-        .slice(0, 5)
-        .join(', ');
+${fullContext}
 
-      const loanSummary =
-        loans.length > 0
-          ? loans
-              .map(
-                (l) =>
-                  `${l.name} ${Math.round((l.amount || 0) / 10000).toLocaleString()}만원(금리 ${
-                    l.rate || 0
-                  }%, 월이자 약 ${Math.round(
-                    ((l.amount || 0) * ((l.rate || 0) / 100)) / 12
-                  ).toLocaleString()}원)`
-              )
-              .join(', ')
-          : '대출 없음';
-
-      const prompt = `우리 부부(30대 맞벌이)의 ${currentYear}년 ${currentMonth}월 실제 자산·현금흐름 데이터입니다. 아래 실제 숫자를 100% 그대로 근거로 삼아 현실적이고 날카로운 자산관리 브리핑을 작성해 주세요.
-
-[1. 목표 자산 & 현재 위치]
-- 목표 자산: ${Math.round(targetAsset / 10000).toLocaleString()}만원
-- 현재 순자산: ${Math.round(netWorth / 10000).toLocaleString()}만원 (달성률 ${achievedPct}%)
-- 목표까지 남은 금액: ${Math.round(remainingToTarget / 10000).toLocaleString()}만원
-- 현재 현금흐름 페이스 기준 예상 소요 기간: ${etaText}
-
-[2. 매월 실제 쌓이는 자산 증식력]
-- 월 정기 저축·투자 + 여유금(기본): ${Math.round(goalProjection.baseMonthlySave / 10000).toLocaleString()}만원 (${goalProjection.baseSourceLabel})
-- 올해 대출 원금 상환 월평균: ${Math.round(goalProjection.monthlyLoanRepayAvg / 10000).toLocaleString()}만원 (올해 누적 ${Math.round(goalProjection.yearLoanRepayTotal / 10000).toLocaleString()}만원)
-- 성과급·야근수당 등 추가수입 월평균: ${Math.round(goalProjection.monthlyExtraAvg / 10000).toLocaleString()}만원
-- 합산 월 자산 증식 속도: 약 ${Math.round(goalProjection.totalMonthlyGrowth / 10000).toLocaleString()}만원/월
-- 월급 배분 후 남편 추가 투자·상환 여유금: ${paycheckSummary.husbandLeftover.toLocaleString()}원/월
-
-[3. 자산시장(주식·ETF) 실시간 현황]
-- 주식·ETF 총 평가액: ${Math.round(totalStockEval / 10000).toLocaleString()}만원
-- 지난달 대비 평가손익: ${stockMonthDiff >= 0 ? '+' : ''}${Math.round(stockMonthDiff / 10000).toLocaleString()}만원 (${stockMonthDiffRate >= 0 ? '+' : ''}${stockMonthDiffRate.toFixed(1)}%)
-- 주요 보유 종목: ${topStocksSummary || '등록된 종목 없음'}
-
-[4. 대출 & 이번 달 생활비 잔여분]
-- 보유 대출: ${loanSummary}
-- 이번 달 가용 생활비: ${dailyBudgetInfo.effectiveBudget.toLocaleString()}원 (사용 ${dailyBudgetInfo.spent.toLocaleString()}원 / 잔액 ${dailyBudgetInfo.remain.toLocaleString()}원 / 투자·상환 전환 ${dailyBudgetInfo.transferredToInvest.toLocaleString()}원)
-
-[작성 규칙 - 반드시 준수]
-1. "식비 10% 아끼세요", "카드대금 분리 확인", "꾸준히 모으세요" 같은 뻔하고 교과서적인 절약 훈계는 절대 쓰지 마세요.
-2. 불필요한 인사말, 과장된 감탄사/이모지 없이 현실주의 재무 파트너처럼 담백하고 구체적인 숫자로만 말하세요.
-3. 반드시 아래 4개 항목 구조로 각 2줄 이내로 핵심만 작성하세요:
-
-📊 [${currentMonth}월 부부 자산 · 목표 브리핑]
-• 목표까지 남은 여정: 현재 순자산·월 자산 증식력(저축+대출상환+추가수입)을 합산했을 때 목표까지 앞으로 얼마나 더 일하면 도달하는지, 그리고 성과급·추가상환이 들어올 때 단축 효과를 구체적 숫자로 진단
-• 자산시장(주식·ETF) 영향: 이번 달 전월비 평가손익(${stockMonthDiff >= 0 ? '+' : ''}${Math.round(stockMonthDiff / 10000).toLocaleString()}만원)이 목표 도달 페이스에 미친 실제 영향과 보유 포트폴리오 한 줄 점검
-• 대출 상환 vs 투자 배분: 현재 대출 금리·월 이자 부담과 여유금·성과급을 고려해, 추가 자금을 대출 원금 상환(확정 이자 절감)과 ETF 투자 중 어디에 어떤 비중으로 넣는 게 유리한지 판단
-• 이번 달 실행 액션: 이번 달 실제 남은 생활비(${dailyBudgetInfo.remain.toLocaleString()}원)·여유금·추가수입 기준으로 지금 바로 실행할 구체적 액션 1~2가지`;
+[작성 원칙]
+1. 위 전체 데이터(특히 아내·남편 각각의 정기 적금·ETF 적립 구조, 대출 금리, 보유 종목별 수익률, 이번 달 실제 실적)를 빠짐없이 정확히 이해한 상태에서 분석하세요.
+2. 매번 똑같은 형식이나 뻔한 절약 훈계("식비 아끼세요", "꾸준히 모으세요")를 반복하지 말고, 지금 데이터에서 가장 중요한 재무 포인트 3~4가지를 골라 자유롭고 설득력 있게 브리핑하세요.
+3. 목표 자산 도달 페이스, 주식·ETF 수익 영향, 대출 상환과 투자의 균형 중 지금 시점에 가장 실질적인 판단과 구체적 숫자를 담아주세요.
+4. 불필요한 인사말·과장된 표현 없이 간결한 불릿(각 2줄 이내)으로 작성하세요.`;
 
       const text = await callGeminiText(prompt, false);
       setAiReport(text);
@@ -967,17 +1033,7 @@ export default function App() {
     }
     setIsAiFollowUpLoading(true);
     try {
-      const loanBrief =
-        loans.length > 0
-          ? loans
-              .map(
-                (l) =>
-                  `${l.name} ${Math.round((l.amount || 0) / 10000).toLocaleString()}만원(금리 ${
-                    l.rate || 0
-                  }%)`
-              )
-              .join(', ')
-          : '없음';
+      const fullContext = buildFullFinancialContext();
       const historyBlock =
         aiFollowUps.length > 0
           ? aiFollowUps
@@ -986,14 +1042,9 @@ export default function App() {
               .join('\n\n')
           : '(없음)';
 
-      const followUpPrompt = `당신은 우리 부부(30대 맞벌이)의 현실적인 재무 파트너입니다. 아래 실제 재무 수치와 직전 AI 브리핑, 이전 대화 맥락을 바탕으로 사용자의 추가 질문에 명확하고 논리적으로 답해 주세요.
+      const followUpPrompt = `당신은 우리 부부(30대 맞벌이)의 현실적인 재무 파트너입니다. 아래 우리 집 가계부의 실시간 전체 데이터와 직전 브리핑·대화 맥락을 모두 참고해 사용자의 질문에 정확하고 논리적으로 답해 주세요.
 
-[우리 집 현재 핵심 수치]
-- 목표 자산: ${Math.round(targetAsset / 10000).toLocaleString()}만원 / 현재 순자산: ${Math.round(netWorth / 10000).toLocaleString()}만원
-- 합산 월 자산 증식 속도: 약 ${Math.round(goalProjection.totalMonthlyGrowth / 10000).toLocaleString()}만원/월 (여유금 ${paycheckSummary.husbandLeftover.toLocaleString()}원/월)
-- 주식·ETF 평가액: ${Math.round(totalStockEval / 10000).toLocaleString()}만원 (전월비 ${stockMonthDiff >= 0 ? '+' : ''}${Math.round(stockMonthDiff / 10000).toLocaleString()}만원)
-- 대출: ${loanBrief}
-- 이번 달 가용 생활비 잔액: ${dailyBudgetInfo.remain.toLocaleString()}원
+${fullContext}
 
 [직전 AI 메인 브리핑]
 ${aiReport}
@@ -1005,8 +1056,9 @@ ${historyBlock}
 ${question}
 
 [답변 규칙]
-1. 사용자의 반문이나 가정이 맞으면 솔직히 인정하고, 세금·변동성·확정 금리(무위험 수익) 등 현실적인 장단점을 숫자로 비교해 주세요.
-2. 불필요한 인사말·과도한 이모지 없이 3~5줄 이내로 핵심만 간결하게 답해 주세요.`;
+1. 위 전체 데이터에 적힌 실제 항목(아내·남편 월급 배분, 적금·ETF, 통장, 대출, 주식 종목 등)을 직접 근거로 들어 답하세요.
+2. 사용자의 반문이나 가정이 타당하면 인정하고, 세금·변동성·확정 금리·현금흐름 관점에서 현실적인 장단점을 숫자로 비교해 주세요.
+3. 불필요한 인사말 없이 3~5줄 이내로 핵심만 명쾌하게 답해 주세요.`;
 
       const answer = await callGeminiText(followUpPrompt, false);
       const nextList = [...aiFollowUps, { id: Date.now(), q: question, a: answer }];
@@ -4828,7 +4880,7 @@ ${bulkSmsText.trim()}
                           value={aiFollowUpInput}
                           onChange={(e) => setAiFollowUpInput(e.target.value)}
                           disabled={isAiFollowUpLoading}
-                          placeholder="추가 질문 (예: S&P500 수익률이 더 높지 않아?)"
+                          placeholder="추가로 궁금한 점을 입력해 주세요"
                           className="flex-1 min-w-0 bg-[#F8FAFC] border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-medium text-[#191F28] outline-none disabled:opacity-50"
                         />
                         <button
