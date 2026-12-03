@@ -846,6 +846,17 @@ export default function App() {
     () => localStorage.getItem('lastAiModelName') || 'gemini-flash-lite-latest'
   );
   const [isAiLoading, setIsAiLoading] = useState(false);
+  const [aiFollowUps, setAiFollowUps] = useState(() => {
+    try {
+      const saved = localStorage.getItem('lastAiFollowUps');
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  });
+  const [aiFollowUpInput, setAiFollowUpInput] = useState('');
+  const [isAiFollowUpLoading, setIsAiFollowUpLoading] = useState(false);
 
   const fetchAiReport = async () => {
     const apiKey = getGeminiApiKey();
@@ -929,12 +940,84 @@ export default function App() {
 
       const text = await callGeminiText(prompt, false);
       setAiReport(text);
+      setAiFollowUps([]);
       localStorage.setItem('lastAiReport', text);
+      localStorage.removeItem('lastAiFollowUps');
     } catch (e) {
       console.error('Gemini API Error:', e);
       alert(`[AI 오류 상세] ${e.message || e}`);
     } finally {
       setIsAiLoading(false);
+    }
+  };
+
+  const handleClearAiFollowUps = () => {
+    setAiFollowUps([]);
+    localStorage.removeItem('lastAiFollowUps');
+  };
+
+  const handleAskAiFollowUp = async (e) => {
+    e.preventDefault();
+    const question = aiFollowUpInput.trim();
+    if (!question || isAiFollowUpLoading) return;
+    const apiKey = getGeminiApiKey();
+    if (!apiKey) {
+      alert('설정 탭에서 Gemini API 키를 입력하시거나 Vercel 환경 변수(VITE_GEMINI_API_KEY)를 확인해 주세요.');
+      return;
+    }
+    setIsAiFollowUpLoading(true);
+    try {
+      const loanBrief =
+        loans.length > 0
+          ? loans
+              .map(
+                (l) =>
+                  `${l.name} ${Math.round((l.amount || 0) / 10000).toLocaleString()}만원(금리 ${
+                    l.rate || 0
+                  }%)`
+              )
+              .join(', ')
+          : '없음';
+      const historyBlock =
+        aiFollowUps.length > 0
+          ? aiFollowUps
+              .slice(-6)
+              .map((item) => `사용자: ${item.q}\nAI: ${item.a}`)
+              .join('\n\n')
+          : '(없음)';
+
+      const followUpPrompt = `당신은 우리 부부(30대 맞벌이)의 현실적인 재무 파트너입니다. 아래 실제 재무 수치와 직전 AI 브리핑, 이전 대화 맥락을 바탕으로 사용자의 추가 질문에 명확하고 논리적으로 답해 주세요.
+
+[우리 집 현재 핵심 수치]
+- 목표 자산: ${Math.round(targetAsset / 10000).toLocaleString()}만원 / 현재 순자산: ${Math.round(netWorth / 10000).toLocaleString()}만원
+- 합산 월 자산 증식 속도: 약 ${Math.round(goalProjection.totalMonthlyGrowth / 10000).toLocaleString()}만원/월 (여유금 ${paycheckSummary.husbandLeftover.toLocaleString()}원/월)
+- 주식·ETF 평가액: ${Math.round(totalStockEval / 10000).toLocaleString()}만원 (전월비 ${stockMonthDiff >= 0 ? '+' : ''}${Math.round(stockMonthDiff / 10000).toLocaleString()}만원)
+- 대출: ${loanBrief}
+- 이번 달 가용 생활비 잔액: ${dailyBudgetInfo.remain.toLocaleString()}원
+
+[직전 AI 메인 브리핑]
+${aiReport}
+
+[이전 추가 질답]
+${historyBlock}
+
+[사용자의 새 질문]
+${question}
+
+[답변 규칙]
+1. 사용자의 반문이나 가정이 맞으면 솔직히 인정하고, 세금·변동성·확정 금리(무위험 수익) 등 현실적인 장단점을 숫자로 비교해 주세요.
+2. 불필요한 인사말·과도한 이모지 없이 3~5줄 이내로 핵심만 간결하게 답해 주세요.`;
+
+      const answer = await callGeminiText(followUpPrompt, false);
+      const nextList = [...aiFollowUps, { id: Date.now(), q: question, a: answer }];
+      setAiFollowUps(nextList);
+      setAiFollowUpInput('');
+      localStorage.setItem('lastAiFollowUps', JSON.stringify(nextList));
+    } catch (err) {
+      console.error('Gemini Follow-up Error:', err);
+      alert(`[AI 추가 질문 오류] ${err.message || err}`);
+    } finally {
+      setIsAiFollowUpLoading(false);
     }
   };
 
@@ -4702,8 +4785,60 @@ ${bulkSmsText.trim()}
                     </div>
                   )}
                   {aiReport ? (
-                    <div className="text-xs text-slate-700 leading-relaxed font-medium whitespace-pre-line bg-[#F8FAFC] p-4 rounded-2xl">
-                      {aiReport}
+                    <div className="flex flex-col gap-2.5">
+                      <div className="text-xs text-slate-700 leading-relaxed font-medium whitespace-pre-line bg-[#F8FAFC] p-4 rounded-2xl">
+                        {aiReport}
+                      </div>
+
+                      {/* 추가 질문 대화 내역 */}
+                      {aiFollowUps.length > 0 && (
+                        <div className="flex flex-col gap-2 pt-1">
+                          <div className="flex justify-between items-center px-1">
+                            <span className="text-[10px] font-extrabold text-slate-400">
+                              추가 질문 ({aiFollowUps.length}건)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleClearAiFollowUps}
+                              className="text-[10px] font-bold text-slate-400 hover:text-rose-500 transition"
+                            >
+                              대화 지우기
+                            </button>
+                          </div>
+                          {aiFollowUps.map((item) => (
+                            <div key={item.id} className="flex flex-col gap-1.5">
+                              <div className="self-end max-w-[88%] bg-[#191F28] text-white text-xs font-semibold px-3 py-2 rounded-2xl rounded-tr-sm leading-relaxed">
+                                {item.q}
+                              </div>
+                              <div className="self-start max-w-[95%] bg-emerald-50/70 border border-emerald-100 text-slate-700 text-xs font-medium px-3.5 py-2.5 rounded-2xl rounded-tl-sm leading-relaxed whitespace-pre-line">
+                                {item.a}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* 추가 질문 입력칸 */}
+                      <form
+                        onSubmit={handleAskAiFollowUp}
+                        className="flex items-center gap-1.5 pt-1"
+                      >
+                        <input
+                          type="text"
+                          value={aiFollowUpInput}
+                          onChange={(e) => setAiFollowUpInput(e.target.value)}
+                          disabled={isAiFollowUpLoading}
+                          placeholder="추가 질문 (예: S&P500 수익률이 더 높지 않아?)"
+                          className="flex-1 min-w-0 bg-[#F8FAFC] border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-medium text-[#191F28] outline-none disabled:opacity-50"
+                        />
+                        <button
+                          type="submit"
+                          disabled={isAiFollowUpLoading || !aiFollowUpInput.trim()}
+                          className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold shrink-0 transition disabled:opacity-40"
+                        >
+                          {isAiFollowUpLoading ? '답변중...' : '질문'}
+                        </button>
+                      </form>
                     </div>
                   ) : (
                     <p className="text-xs text-slate-500 leading-relaxed font-medium bg-[#F8FAFC] p-3.5 rounded-2xl">
