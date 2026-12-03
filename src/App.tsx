@@ -202,7 +202,7 @@ function classifyKoreanMerchant(storeName) {
   return '용돈/기타';
 }
 
-function App() {
+export default function App() {
   // --- 오늘 날짜 자동 계산 헬퍼 ---
   const todayInfo = useMemo(() => {
     const now = new Date();
