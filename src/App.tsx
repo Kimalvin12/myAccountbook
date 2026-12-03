@@ -775,11 +775,10 @@ export default function App() {
       throw new Error(data.error?.message || `HTTP ${res.status}`);
     };
 
-    // 1단계: 공식 자동 최신 별칭(gemini-flash-latest) 및 현재 안정 모델 순차 시도
+    // 1단계: 버전 숫자를 고정하지 않고 Google 공식 영구 최신 별칭만 순차 시도
     const primaryModels = [
+      'gemini-flash-lite-latest',
       'gemini-flash-latest',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
     ];
     let lastErr = null;
     for (const modelName of primaryModels) {
@@ -790,25 +789,37 @@ export default function App() {
       }
     }
 
-    // 2단계: 미래에 모델 버전이 개정되어 위 목록이 만료된 경우, Google API에서 사용 가능한 최신 Flash 모델을 스스로 자동 탐지
+    // 2단계: 별칭 호출 실패 시 Google API에서 현재 사용 가능한 텍스트 전용 Flash/Flash-Lite 모델을 자동 탐지
     try {
       const listRes = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`
       );
       if (listRes.ok) {
         const listData = await listRes.json();
+        const parseVer = (name) => {
+          const m = name.match(/gemini-(\d+(?:\.\d+)?)/i);
+          return m ? parseFloat(m[1]) : 0;
+        };
         const liveFlash = (listData.models || [])
           .filter(
             (m) =>
               Array.isArray(m.supportedGenerationMethods) &&
               m.supportedGenerationMethods.includes('generateContent') &&
               /gemini.*flash/i.test(m.name) &&
-              !/vision|exp|tts|audio|image/i.test(m.name)
+              !/omni|live|video|vision|exp|tts|audio|image|robotics|computer|embedding|aqa|learnlm/i.test(
+                m.name
+              )
           )
           .map((m) => m.name.replace(/^models\//, ''))
-          .sort()
-          .reverse();
-        for (const autoModel of liveFlash.slice(0, 3)) {
+          .sort((a, b) => {
+            const aLite = /lite/i.test(a) ? 1 : 0;
+            const bLite = /lite/i.test(b) ? 1 : 0;
+            if (aLite !== bLite) return bLite - aLite;
+            const diffVer = parseVer(b) - parseVer(a);
+            if (diffVer !== 0) return diffVer;
+            return b.localeCompare(a);
+          });
+        for (const autoModel of liveFlash.slice(0, 8)) {
           if (primaryModels.includes(autoModel)) continue;
           try {
             return await tryModel(autoModel);
@@ -3504,7 +3515,7 @@ ${bulkSmsText.trim()}
                 />
               </div>
 
-              <div className="flex justify-between items-center text-xs flex-wrap gap-1">
+              <div className="flex flex-col gap-0.5 text-xs">
                 <span className="font-bold text-slate-700">
                   가용 생활비 {dailyBudgetInfo.effectiveBudget.toLocaleString()}원 중{' '}
                   <b
@@ -3518,6 +3529,13 @@ ${bulkSmsText.trim()}
                     {dailyBudgetInfo.remain >= 0 ? '남았어요' : '초과했어요'}
                   </b>
                 </span>
+                {dailyBudgetInfo.prevMonthRollover !== 0 && (
+                  <span className="text-[11px] font-semibold text-slate-400">
+                    기본 목표 {dailyBudgetInfo.baseBudget.toLocaleString()}원{' '}
+                    {dailyBudgetInfo.prevMonthRollover >= 0 ? '+' : '−'} 전월 이월{' '}
+                    {Math.abs(dailyBudgetInfo.prevMonthRollover).toLocaleString()}원
+                  </span>
+                )}
               </div>
 
               {dailyBudgetInfo.transferredToInvest > 0 && (
