@@ -201,7 +201,7 @@ function classifyKoreanMerchant(storeName) {
   return '용돈/기타';
 }
 
-export default function App() {
+function App() {
   // --- 오늘 날짜 자동 계산 헬퍼 ---
   const todayInfo = useMemo(() => {
     const now = new Date();
@@ -221,6 +221,21 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('activeTab', activeTab);
   }, [activeTab]);
+
+  // Pretendard 웹폰트 & 숫자 폭 정렬(tabular-nums) 자동 로드
+  useEffect(() => {
+    if (!document.getElementById('pretendard-font-link')) {
+      const link = document.createElement('link');
+      link.id = 'pretendard-font-link';
+      link.rel = 'stylesheet';
+      link.href =
+        'https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css';
+      document.head.appendChild(link);
+    }
+    document.body.style.fontFamily =
+      '"Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif';
+    document.body.style.fontFeatureSettings = '"tnum"';
+  }, []);
 
   const [ownerFilter, setOwnerFilter] = useState('전체');
   const [roomCode, setRoomCode] = useState(() => {
@@ -483,10 +498,21 @@ export default function App() {
     category: '식비',
     amount: '',
     owner: '공동',
+    paymentMethod: '',
     memo: '',
     note: '',
     isSpecial: false,
+    isFixed: false,
   });
+
+  // 고정비 템플릿 & 연말정산 부부 연봉 프로필 (초기값 빈 상태 - 하드코딩 없음)
+  const [fixedExpenses, setFixedExpenses] = useState([]);
+  const [fixedModal, setFixedModal] = useState({ open: false, item: null });
+  const [taxProfile, setTaxProfile] = useState({
+    husbandSalary: '',
+    wifeSalary: '',
+  });
+  const [bulkPaymentMethod, setBulkPaymentMethod] = useState('');
 
   // 카드 결제 문자/카톡/캡처 사진 스마트 분석 상태
   const [smsText, setSmsText] = useState('');
@@ -543,9 +569,18 @@ export default function App() {
   const [addShares, setAddShares] = useState('50');
   const [addPrice, setAddPrice] = useState('205000');
 
-  // 리포트 탭: 순자산 추이 툴팁 및 금융자산 전월비 상세 토글
+  // 리포트 탭: 내부 서브탭(소비 결산 / 고정비·비정기 / 연말정산·자산), 순자산 툴팁, 6개월 차트 기준월 독립
+  const [reportSubTab, setReportSubTab] = useState('summary'); // 'summary' | 'fixed' | 'tax'
+  const [chartEndYear, setChartEndYear] = useState(todayInfo.year);
+  const [chartEndMonth, setChartEndMonth] = useState(todayInfo.month);
   const [selectedTrendIndex, setSelectedTrendIndex] = useState(5);
   const [isStockDetailOpen, setIsStockDetailOpen] = useState(false);
+
+  const shiftChartWindow = (deltaMonths) => {
+    const d = new Date(chartEndYear, chartEndMonth - 1 + deltaMonths, 1);
+    setChartEndYear(d.getFullYear());
+    setChartEndMonth(d.getMonth() + 1);
+  };
 
   // 가계부 내역 검색 & 스마트 필터 상태
   const [searchQuery, setSearchQuery] = useState('');
@@ -567,6 +602,13 @@ export default function App() {
           if (Array.isArray(data.realEstates)) setRealEstates(data.realEstates);
           if (Array.isArray(data.loans)) setLoans(data.loans);
           if (Array.isArray(data.stocks)) setStocks(data.stocks);
+          if (Array.isArray(data.fixedExpenses)) setFixedExpenses(data.fixedExpenses);
+          if (data.taxProfile && typeof data.taxProfile === 'object') {
+            setTaxProfile({
+              husbandSalary: data.taxProfile.husbandSalary ?? '',
+              wifeSalary: data.taxProfile.wifeSalary ?? '',
+            });
+          }
           if (typeof data.targetAsset === 'number') setTargetAsset(data.targetAsset);
           if (typeof data.monthlyBudget === 'number') setMonthlyBudget(data.monthlyBudget);
           setSyncStatus(`실시간 함께 쓰는 중 · ${roomCode}`);
@@ -590,9 +632,12 @@ export default function App() {
     if (overrides.realEstates !== undefined) payload.realEstates = overrides.realEstates;
     if (overrides.loans !== undefined) payload.loans = overrides.loans;
     if (overrides.stocks !== undefined) payload.stocks = overrides.stocks;
+    if (overrides.fixedExpenses !== undefined) payload.fixedExpenses = overrides.fixedExpenses;
+    if (overrides.taxProfile !== undefined) payload.taxProfile = overrides.taxProfile;
     if (overrides.targetAsset !== undefined) payload.targetAsset = overrides.targetAsset;
     if (overrides.monthlyBudget !== undefined) payload.monthlyBudget = overrides.monthlyBudget;
 
+    if (Object.keys(payload).length === 0) return;
     try {
       await setDoc(doc(db, 'budgets', roomCode), payload, { merge: true });
     } catch (e) {
@@ -615,34 +660,71 @@ export default function App() {
     if (!apiKey) {
       throw new Error('VITE_GEMINI_API_KEY 미설정 (설정 탭에서 API 키를 입력하거나 Vercel 환경변수를 확인해주세요)');
     }
-    const models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash'];
+    const tryModel = async (modelName) => {
+      const parts = [{ text: promptText }, ...imageParts];
+      const bodyObj = { contents: [{ parts }] };
+      if (useSearch) bodyObj.tools = [{ google_search: {} }];
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyObj),
+        }
+      );
+      const data = await res.json();
+      if (res.ok && data.candidates?.[0]?.content?.parts?.[0]?.text) {
+        return data.candidates[0].content.parts[0].text;
+      }
+      throw new Error(data.error?.message || `HTTP ${res.status}`);
+    };
+
+    // 1단계: 공식 자동 최신 별칭(gemini-flash-latest) 및 현재 안정 모델 순차 시도
+    const primaryModels = [
+      'gemini-flash-latest',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+    ];
     let lastErr = null;
-    for (const modelName of models) {
+    for (const modelName of primaryModels) {
       try {
-        const parts = [{ text: promptText }, ...imageParts];
-        const bodyObj = {
-          contents: [{ parts }],
-        };
-        if (useSearch) {
-          bodyObj.tools = [{ google_search: {} }];
-        }
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(bodyObj),
-          }
-        );
-        const data = await res.json();
-        if (res.ok && data.candidates?.[0]?.content?.parts?.[0]?.text) {
-          return data.candidates[0].content.parts[0].text;
-        }
-        lastErr = new Error(data.error?.message || `HTTP ${res.status}`);
+        return await tryModel(modelName);
       } catch (err) {
         lastErr = err;
       }
     }
+
+    // 2단계: 미래에 모델 버전이 개정되어 위 목록이 만료된 경우, Google API에서 사용 가능한 최신 Flash 모델을 스스로 자동 탐지
+    try {
+      const listRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`
+      );
+      if (listRes.ok) {
+        const listData = await listRes.json();
+        const liveFlash = (listData.models || [])
+          .filter(
+            (m) =>
+              Array.isArray(m.supportedGenerationMethods) &&
+              m.supportedGenerationMethods.includes('generateContent') &&
+              /gemini.*flash/i.test(m.name) &&
+              !/vision|exp|tts|audio|image/i.test(m.name)
+          )
+          .map((m) => m.name.replace(/^models\//, ''))
+          .sort()
+          .reverse();
+        for (const autoModel of liveFlash.slice(0, 3)) {
+          if (primaryModels.includes(autoModel)) continue;
+          try {
+            return await tryModel(autoModel);
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+      }
+    } catch (discoverErr) {
+      lastErr = discoverErr;
+    }
+
     throw lastErr || new Error('Gemini 응답 실패');
   };
 
@@ -906,12 +988,59 @@ export default function App() {
     }
   };
 
-  // --- 4) 카드 결제 문자/카톡 스마트 파싱 (규칙 파서 + Gemini AI 업종 추론 결합) ---
+  // --- 4) 카드 결제 문자/카톡 & 일상어 멀티 입력 스마트 파싱 ---
+  const extractKoreanAmount = (text) => {
+    const s = String(text || '');
+    // 예: 3만5천원, 3만 5천원, 1.5만원, 9천원, 18,000원
+    const manCheon = s.match(/(\d+(?:\.\d+)?)\s*만\s*(\d+(?:\.\d+)?)\s*천\s*원?/);
+    if (manCheon) {
+      return Math.round(Number(manCheon[1]) * 10000 + Number(manCheon[2]) * 1000);
+    }
+    const manOnly = s.match(/(\d+(?:\.\d+)?)\s*만\s*원?/);
+    if (manOnly) {
+      return Math.round(Number(manOnly[1]) * 10000);
+    }
+    const cheonOnly = s.match(/(\d+(?:\.\d+)?)\s*천\s*원?/);
+    if (cheonOnly) {
+      return Math.round(Number(cheonOnly[1]) * 1000);
+    }
+    const numWon = s.match(/([\d,]+)\s*원/);
+    if (numWon) {
+      const v = parseInt(numWon[1].replace(/,/g, ''), 10);
+      if (v > 0) return v;
+    }
+    return 0;
+  };
+
   const parseRawSmsBlocks = (rawText) => {
-    const blocks = rawText
+    const rawTrim = String(rawText || '').trim();
+    if (!rawTrim) return [];
+
+    // 빈 줄 기준 분리 후, 카드 알림 형식이 아닌 일상어 문장("점심 9천원, 커피 5,500원")은 쉼표/줄바꿈 단위로 추가 분리
+    const rawParagraphs = rawTrim
       .split(/\n\s*\n/)
       .map((b) => b.trim())
       .filter(Boolean);
+
+    const blocks = [];
+    for (const para of rawParagraphs) {
+      const isFormalSms =
+        /Web발신|승인|일시불|할부|누적|가맹점|잔액|\[.*카드.*\]/.test(para);
+      if (isFormalSms) {
+        blocks.push(para);
+      } else {
+        // 줄바꿈이나 쉼표(단, 숫자 천단위 콤마 5,500은 제외!) 기준으로 분할
+        const splitPieces = para
+          .split(/\n|,(?!\d{3})/)
+          .map((p) => p.trim())
+          .filter(Boolean);
+        if (splitPieces.length > 1 && splitPieces.every((p) => extractKoreanAmount(p) > 0)) {
+          blocks.push(...splitPieces);
+        } else {
+          blocks.push(para);
+        }
+      }
+    }
 
     return blocks.map((block) => {
       // 1) 금액 추출 ("누적" 금액은 제외하고 결제 승인금액 우선 추출)
@@ -922,20 +1051,14 @@ export default function App() {
       let amount = 0;
       for (const line of lines) {
         if (line.includes('누적') || line.includes('잔액')) continue;
-        const m = line.match(/([\d,]+)\s*원/);
-        if (m) {
-          const val = parseInt(m[1].replace(/,/g, ''), 10);
-          if (val > 0) {
-            amount = val;
-            break;
-          }
+        const val = extractKoreanAmount(line);
+        if (val > 0) {
+          amount = val;
+          break;
         }
       }
       if (amount === 0) {
-        const fallbackMatch = block.match(/([\d,]+)\s*원/);
-        if (fallbackMatch) {
-          amount = parseInt(fallbackMatch[1].replace(/,/g, ''), 10);
-        }
+        amount = extractKoreanAmount(block);
       }
 
       // 2) 날짜 추출 (MM/DD 또는 YYYY-MM-DD 또는 MM월 DD일)
@@ -1012,11 +1135,13 @@ export default function App() {
         }
       }
 
-      // 만약 한 줄짜리 간편 입력 (예: "LGU+ 25000원 결제" 또는 "할머니순대국 18000원")인 경우
+      // 한 줄짜리 간편 입력 (예: "점심 9천원", "커피 5,500원") 처리
       if (!store || store === block) {
         store = block
           .replace(/\[Web발신\]/gi, '')
-          .replace(/[\d,]+원/g, '')
+          .replace(/\d+(?:\.\d+)?\s*만\s*\d+(?:\.\d+)?\s*천\s*원?/g, '')
+          .replace(/\d+(?:\.\d+)?\s*[만천]\s*원?/g, '')
+          .replace(/[\d,]+\s*원/g, '')
           .replace(/\d{1,2}[/.]\d{1,2}(\s+\d{1,2}:\d{2})?/g, '')
           .replace(/(일시불|할부|승인|결제|결재)/g, '')
           .trim();
@@ -1187,13 +1312,29 @@ export default function App() {
     }
   };
 
-  // 단건 문자 붙여넣기 분석 (내역 입력 모달 내)
+  // 단건 문자/일상어 붙여넣기 분석 (2건 이상이면 일괄 입력 모달로 자동 전환)
   const handleAnalyzeSingleSms = async () => {
     if (!smsText.trim()) return;
     setIsSmsParsing(true);
     try {
       // 1차: 내장 스마트 파서로 즉시 추출
-      const [firstParsed] = parseRawSmsBlocks(smsText);
+      const allParsed = parseRawSmsBlocks(smsText).filter((i) => Number(i.amount) > 0);
+      if (allParsed.length > 1) {
+        setIsTxModalOpen(false);
+        setBulkSmsText(smsText);
+        setBulkImages([]);
+        setBulkOwner(ownerFilter === '전체' ? '공동' : ownerFilter);
+        setBulkPaymentMethod(txForm.paymentMethod || '');
+        setParsedBulkItems(
+          allParsed.map((it) => ({
+            ...it,
+            isSpecial: false,
+          }))
+        );
+        setIsBulkSmsModalOpen(true);
+        return;
+      }
+      const firstParsed = allParsed[0] || parseRawSmsBlocks(smsText)[0];
       let finalData = { ...firstParsed };
 
       // 2차: Gemini API 키가 있으면 애매한 식당/상점 이름까지 AI가 정확히 카테고리 분류
@@ -1383,9 +1524,11 @@ ${bulkSmsText.trim()}
       category: item.category,
       amount: Number(item.amount),
       owner: bulkOwner || item.owner || '공동',
+      paymentMethod: bulkPaymentMethod || item.paymentMethod || '',
       memo: item.memo,
       note: item.note || '',
       isSpecial: false,
+      isFixed: false,
     }));
     const updated = [...newTxs, ...transactions];
     setTransactions(updated);
@@ -1543,11 +1686,11 @@ ${bulkSmsText.trim()}
     Math.round((reportExpense / monthlyBudget) * 100)
   );
 
-  // --- 추천 1) 실제 전월 대비 증감률 계산 & 최근 6개월 월별 소비 추이 데이터 ---
+  // --- 추천 1) 실제 전월 대비 증감률 계산 & 최근 6개월 월별 소비 추이 데이터 (기준월 독립으로 앞뒤 자유 이동) ---
   const sixMonthTrend = useMemo(() => {
     const result = [];
     for (let offset = 5; offset >= 0; offset--) {
-      const d = new Date(currentYear, currentMonth - 1 - offset, 1);
+      const d = new Date(chartEndYear, chartEndMonth - 1 - offset, 1);
       const y = d.getFullYear();
       const m = d.getMonth() + 1;
       const prefix = `${y}-${String(m).padStart(2, '0')}`;
@@ -1570,16 +1713,29 @@ ${bulkSmsText.trim()}
         income: inc,
         expense: exp,
         surplus: inc - exp,
-        isCurrent: offset === 0,
+        isCurrent: y === currentYear && m === currentMonth,
       });
     }
     return result;
-  }, [transactions, currentYear, currentMonth, ownerFilter, includeSpecial]);
+  }, [transactions, chartEndYear, chartEndMonth, currentYear, currentMonth, ownerFilter, includeSpecial]);
 
-  const prevMonthExpense =
-    sixMonthTrend.length >= 2
-      ? sixMonthTrend[sixMonthTrend.length - 2].expense
-      : 0;
+  // 선택 월 기준 실제 전월 지출 (차트 범위와 무관하게 정확히 전월 계산)
+  const prevMonthExpense = useMemo(() => {
+    const prevD = new Date(currentYear, currentMonth - 2, 1);
+    const prevPrefix = `${prevD.getFullYear()}-${String(
+      prevD.getMonth() + 1
+    ).padStart(2, '0')}`;
+    return transactions
+      .filter(
+        (t) =>
+          t.date.startsWith(prevPrefix) &&
+          matchOwner(t.owner) &&
+          (includeSpecial ? true : !t.isSpecial) &&
+          t.type === '지출' &&
+          t.category !== '이체/카드대금'
+      )
+      .reduce((a, b) => a + b.amount, 0);
+  }, [transactions, currentYear, currentMonth, ownerFilter, includeSpecial]);
   const momChangePct =
     prevMonthExpense > 0
       ? ((reportExpense - prevMonthExpense) / prevMonthExpense) * 100
@@ -1611,11 +1767,47 @@ ${bulkSmsText.trim()}
     100,
     Math.max(0, (netWorth / targetAsset) * 100)
   );
-  const monthlySavingEst = Math.max(500000, reportIncome - reportExpense);
+  // 월 저축액 추정 (고정값 없이 실제 순저축 기반: 이번 달 수입 있으면 이번 달 순저축, 없으면 최근 수입 기록 월 평균 순저축)
+  const { monthlySavingEst, savingEstLabel } = useMemo(() => {
+    if (reportIncome > 0) {
+      const curSurplus = reportIncome - reportExpense;
+      return {
+        monthlySavingEst: Math.max(0, curSurplus),
+        savingEstLabel: '이번 달 순저축',
+      };
+    }
+    // 최근 수입이 기록된 달들의 실제 순저축 평균 계산
+    const byMonth = {};
+    transactions
+      .filter((t) => matchOwner(t.owner))
+      .forEach((t) => {
+        const ym = t.date.slice(0, 7);
+        if (!byMonth[ym]) byMonth[ym] = { inc: 0, exp: 0 };
+        if (t.type === '수입') byMonth[ym].inc += t.amount;
+        else if (t.type === '지출' && t.category !== '이체/카드대금') {
+          byMonth[ym].exp += t.amount;
+        }
+      });
+    const validMonths = Object.values(byMonth).filter((m) => m.inc > 0);
+    if (validMonths.length > 0) {
+      const avgSurplus = Math.round(
+        validMonths.reduce((acc, m) => acc + (m.inc - m.exp), 0) /
+          validMonths.length
+      );
+      return {
+        monthlySavingEst: Math.max(0, avgSurplus),
+        savingEstLabel: '최근 평균 월 저축',
+      };
+    }
+    return { monthlySavingEst: 0, savingEstLabel: '월 저축' };
+  }, [reportIncome, reportExpense, transactions, ownerFilter]);
+
   const monthsToTarget =
     netWorth >= targetAsset
       ? 0
-      : Math.ceil((targetAsset - netWorth) / monthlySavingEst);
+      : monthlySavingEst > 0
+      ? Math.ceil((targetAsset - netWorth) / monthlySavingEst)
+      : null;
 
   // 금융자산(주식·ETF) 전월 대비 증감 및 등락률 계산 (네이버 실시간 공식 전월 종가 기반)
   const stockMonthDiff = useMemo(() => {
@@ -1685,6 +1877,313 @@ ${bulkSmsText.trim()}
     });
   }, [reportTxs, reportExpense]);
 
+  // --- [신규 1] 일일 권장 생활비 코칭 (100% 실제 월 예산 & 지출 기준 동적 계산) ---
+  const dailyBudgetInfo = useMemo(() => {
+    const pureMonthlyExpense = monthlyTxs
+      .filter((t) => t.type === '지출' && t.category !== '이체/카드대금')
+      .reduce((acc, t) => acc + t.amount, 0);
+    const pureCount = monthlyTxs.filter(
+      (t) => t.type === '지출' && t.category !== '이체/카드대금'
+    ).length;
+    const remain = monthlyBudget - pureMonthlyExpense;
+    const isCurrentRealMonth =
+      currentYear === todayInfo.year && currentMonth === todayInfo.month;
+    const isPastMonth =
+      currentYear < todayInfo.year ||
+      (currentYear === todayInfo.year && currentMonth < todayInfo.month);
+    const remainDays = isCurrentRealMonth
+      ? Math.max(1, daysInMonth - Number(todayInfo.dateStr.split('-')[2]) + 1)
+      : isPastMonth
+      ? 0
+      : daysInMonth;
+    const dailyAllowance =
+      remainDays > 0 && remain > 0 ? Math.floor(remain / remainDays) : 0;
+    const usedPct =
+      monthlyBudget > 0
+        ? Math.min(100, Math.round((pureMonthlyExpense / monthlyBudget) * 100))
+        : 0;
+    return {
+      spent: pureMonthlyExpense,
+      count: pureCount,
+      remain,
+      remainDays,
+      dailyAllowance,
+      usedPct,
+      isPastMonth,
+    };
+  }, [monthlyTxs, monthlyBudget, currentYear, currentMonth, daysInMonth, todayInfo]);
+
+  // --- [신규 2] 고정비 · 변동비 · 비정기(큰돈) 3단 분리 및 올해 비정기 누적 ---
+  const expenseStructure = useMemo(() => {
+    const validExpenses = monthlyTxs.filter(
+      (t) => t.type === '지출' && t.category !== '이체/카드대금'
+    );
+    const irregularList = validExpenses.filter((t) => Boolean(t.isSpecial));
+    const fixedList = validExpenses.filter(
+      (t) => !t.isSpecial && (Boolean(t.isFixed) || t.category === '주거/통신')
+    );
+    const variableList = validExpenses.filter(
+      (t) => !t.isSpecial && !t.isFixed && t.category !== '주거/통신'
+    );
+    const fixedTotal = fixedList.reduce((a, b) => a + b.amount, 0);
+    const variableTotal = variableList.reduce((a, b) => a + b.amount, 0);
+    const irregularTotal = irregularList.reduce((a, b) => a + b.amount, 0);
+    const fixedRatio =
+      totalMonthIncome > 0 ? (fixedTotal / totalMonthIncome) * 100 : null;
+    const netSurplus =
+      totalMonthIncome - fixedTotal - variableTotal - irregularTotal;
+
+    // 고정비 항목별 집계
+    const fixedItems = fixedList.map((t) => ({
+      id: t.id,
+      name: t.memo || t.category,
+      category: t.category,
+      amount: t.amount,
+      incomePct:
+        totalMonthIncome > 0 ? (t.amount / totalMonthIncome) * 100 : null,
+    }));
+
+    return {
+      fixedList,
+      variableList,
+      irregularList,
+      fixedTotal,
+      variableTotal,
+      irregularTotal,
+      fixedRatio,
+      netSurplus,
+      fixedItems,
+    };
+  }, [monthlyTxs, totalMonthIncome]);
+
+  const yearlyIrregular = useMemo(() => {
+    const yearPrefix = `${currentYear}-`;
+    const list = transactions
+      .filter(
+        (t) =>
+          t.date.startsWith(yearPrefix) &&
+          matchOwner(t.owner) &&
+          t.type === '지출' &&
+          Boolean(t.isSpecial)
+      )
+      .sort((a, b) => b.date.localeCompare(a.date));
+    const total = list.reduce((a, b) => a + b.amount, 0);
+    return { list, total };
+  }, [transactions, currentYear, ownerFilter]);
+
+  // --- [신규 3] 연말정산 누구 카드가 유리할까? (부부 25% 문턱 실시간 계산) ---
+  const taxSimInfo = useMemo(() => {
+    const yearPrefix = `${currentYear}-`;
+    const yearExpenses = transactions.filter(
+      (t) =>
+        t.date.startsWith(yearPrefix) &&
+        t.type === '지출' &&
+        t.category !== '이체/카드대금'
+    );
+    let husbandCard = 0;
+    let wifeCard = 0;
+    let checkCash = 0;
+    let unassigned = 0;
+
+    yearExpenses.forEach((t) => {
+      if (t.paymentMethod === '남편 카드') husbandCard += t.amount;
+      else if (t.paymentMethod === '아내 카드') wifeCard += t.amount;
+      else if (
+        t.paymentMethod === '체크카드' ||
+        t.paymentMethod === '현금·이체'
+      ) {
+        checkCash += t.amount;
+      } else {
+        unassigned += t.amount;
+      }
+    });
+
+    const hSalWon = Number(taxProfile.husbandSalary || 0) * 10000;
+    const wSalWon = Number(taxProfile.wifeSalary || 0) * 10000;
+    const hThreshold = Math.round(hSalWon * 0.25);
+    const wThreshold = Math.round(wSalWon * 0.25);
+    const hPct =
+      hThreshold > 0 ? Math.min(100, Math.round((husbandCard / hThreshold) * 100)) : 0;
+    const wPct =
+      wThreshold > 0 ? Math.min(100, Math.round((wifeCard / wThreshold) * 100)) : 0;
+
+    let recommendation = '';
+    if (hSalWon > 0 && wSalWon > 0) {
+      const hRemain = Math.max(0, hThreshold - husbandCard);
+      const wRemain = Math.max(0, wThreshold - wifeCard);
+      if (hRemain === 0 && wRemain === 0) {
+        recommendation =
+          '두 분 모두 25% 문턱을 넘었습니다. 이제부터는 공제율(30%)이 더 높은 체크카드·현금영수증 사용이 유리합니다.';
+      } else if (hRemain > 0 && wRemain > 0) {
+        if (hRemain <= wRemain) {
+          recommendation = `남편 카드가 25% 문턱까지 ${Math.round(
+            hRemain / 10000
+          ).toLocaleString()}만원 남아 더 가깝습니다. 남편 카드로 몰아 쓰는 편이 공제 달성에 유리합니다.`;
+        } else {
+          recommendation = `아내 카드가 25% 문턱까지 ${Math.round(
+            wRemain / 10000
+          ).toLocaleString()}만원 남아 더 가깝습니다. 아내 카드로 몰아 쓰는 편이 공제 달성에 유리합니다.`;
+        }
+      } else if (hRemain === 0) {
+        recommendation =
+          '남편 카드는 이미 25% 기준을 돌파해 초과분 공제가 적용 중입니다. 남편 체크카드·현금영수증이나 아내 카드 집중 사용을 검토해 보세요.';
+      } else {
+        recommendation =
+          '아내 카드는 이미 25% 기준을 돌파해 초과분 공제가 적용 중입니다. 아내 체크카드·현금영수증이나 남편 카드 집중 사용을 검토해 보세요.';
+      }
+    }
+
+    return {
+      husbandCard,
+      wifeCard,
+      checkCash,
+      unassigned,
+      hSalWon,
+      wSalWon,
+      hThreshold,
+      wThreshold,
+      hPct,
+      wPct,
+      recommendation,
+    };
+  }, [transactions, currentYear, taxProfile]);
+
+  // --- [신규 4] 자산 구성비 도넛 & 부부 명의별 비중 바 (100% 실제 자산 합산) ---
+  const assetPortfolioCharts = useMemo(() => {
+    const grossTotal = totalRealEstate + totalStockEval + totalCash;
+    const rawSlices = [
+      { label: '부동산/보증금', amt: totalRealEstate, color: '#3b82f6' },
+      { label: '주식/ETF', amt: totalStockEval, color: '#10b981' },
+      { label: '예·적금/현금', amt: totalCash, color: '#f59e0b' },
+    ].filter((s) => s.amt > 0);
+
+    let cum = 0;
+    const slices = rawSlices.map((s) => {
+      const exactPct = grossTotal > 0 ? (s.amt / grossTotal) * 100 : 0;
+      const startPct = cum;
+      cum += exactPct;
+      return {
+        ...s,
+        exactPct,
+        pct: Math.round(exactPct),
+        startPct,
+      };
+    });
+
+    // 명의별 총자산 (통장 + 부동산 + 주식)
+    const ownerTotals = { 남편: 0, 아내: 0, 공동: 0 };
+    accounts.forEach((a) => {
+      if (ownerTotals[a.owner] !== undefined) ownerTotals[a.owner] += a.balance;
+    });
+    realEstates.forEach((r) => {
+      if (ownerTotals[r.owner] !== undefined) ownerTotals[r.owner] += r.amount;
+    });
+    stocks.forEach((s) => {
+      if (ownerTotals[s.owner] !== undefined) {
+        ownerTotals[s.owner] += (s.shares || 0) * (s.currentPrice || 0);
+      }
+    });
+    const allOwnerGross =
+      ownerTotals['남편'] + ownerTotals['아내'] + ownerTotals['공동'];
+    const ownerShares = [
+      {
+        owner: '남편',
+        amt: ownerTotals['남편'],
+        pct: allOwnerGross > 0 ? (ownerTotals['남편'] / allOwnerGross) * 100 : 0,
+        color: '#3b82f6',
+      },
+      {
+        owner: '아내',
+        amt: ownerTotals['아내'],
+        pct: allOwnerGross > 0 ? (ownerTotals['아내'] / allOwnerGross) * 100 : 0,
+        color: '#ec4899',
+      },
+      {
+        owner: '공동',
+        amt: ownerTotals['공동'],
+        pct: allOwnerGross > 0 ? (ownerTotals['공동'] / allOwnerGross) * 100 : 0,
+        color: '#10b981',
+      },
+    ];
+
+    return { grossTotal, slices, ownerShares, allOwnerGross };
+  }, [totalRealEstate, totalStockEval, totalCash, accounts, realEstates, stocks]);
+
+  // --- 고정비 템플릿 저장/삭제/이번 달 일괄등록 핸들러 ---
+  const saveFixedExpense = (e) => {
+    e.preventDefault();
+    const form = new FormData(e.target);
+    const item = {
+      id: fixedModal.item?.id || Date.now(),
+      name: String(form.get('name') || '').trim(),
+      category: form.get('category') || '주거/통신',
+      amount: Number(form.get('amount') || 0),
+      day: Math.min(31, Math.max(1, Number(form.get('day') || 1))),
+      owner: form.get('owner') || '공동',
+      paymentMethod: form.get('paymentMethod') || '',
+    };
+    if (!item.name || item.amount <= 0) return;
+    const updated = fixedModal.item
+      ? fixedExpenses.map((f) => (f.id === item.id ? item : f))
+      : [...fixedExpenses, item];
+    setFixedExpenses(updated);
+    syncToCloud({ fixedExpenses: updated });
+    setFixedModal({ open: false, item: null });
+  };
+
+  const deleteFixedExpense = (id) => {
+    const target = fixedExpenses.find((f) => f.id === id);
+    if (!window.confirm(`[${target?.name || '고정비'}] 템플릿을 삭제하시겠습니까?`))
+      return;
+    const updated = fixedExpenses.filter((f) => f.id !== id);
+    setFixedExpenses(updated);
+    syncToCloud({ fixedExpenses: updated });
+  };
+
+  const handleApplyFixedExpensesToMonth = () => {
+    if (fixedExpenses.length === 0) {
+      setFixedModal({ open: true, item: null });
+      return;
+    }
+    const existingKeys = new Set(
+      transactions
+        .filter((t) => t.date.startsWith(monthPrefix) && t.type === '지출')
+        .map((t) => `${t.memo}|${t.amount}`)
+    );
+    const now = Date.now();
+    const toAdd = [];
+    fixedExpenses.forEach((fx, idx) => {
+      const key = `${fx.name}|${fx.amount}`;
+      if (existingKeys.has(key)) return;
+      const safeDay = Math.min(fx.day || 1, daysInMonth);
+      const dateStr = `${currentYear}-${String(currentMonth).padStart(
+        2,
+        '0'
+      )}-${String(safeDay).padStart(2, '0')}`;
+      toAdd.push({
+        id: now + idx,
+        date: dateStr,
+        type: '지출',
+        category: fx.category || '주거/통신',
+        amount: fx.amount,
+        owner: fx.owner || '공동',
+        paymentMethod: fx.paymentMethod || '',
+        memo: fx.name,
+        note: '고정비 자동등록',
+        isSpecial: false,
+        isFixed: true,
+      });
+    });
+    if (toAdd.length === 0) {
+      alert(`${currentMonth}월 달력에 이미 모든 고정비가 등록되어 있습니다.`);
+      return;
+    }
+    const updated = [...toAdd, ...transactions];
+    setTransactions(updated);
+    syncToCloud({ transactions: updated });
+    alert(`${currentMonth}월 달력에 고정비 ${toAdd.length}건이 등록되었습니다.`);
+  };
+
   // --- 영수증 추가/수정/삭제 핸들러 ---
   const openAddTxModal = (dateStr) => {
     setEditingTx(null);
@@ -1695,9 +2194,11 @@ ${bulkSmsText.trim()}
       category: '식비',
       amount: '',
       owner: ownerFilter === '전체' ? '공동' : ownerFilter,
+      paymentMethod: '',
       memo: '',
       note: '',
       isSpecial: false,
+      isFixed: false,
     });
     setIsTxModalOpen(true);
   };
@@ -1707,6 +2208,8 @@ ${bulkSmsText.trim()}
     setSmsText('');
     setTxForm({
       ...tx,
+      paymentMethod: tx.paymentMethod || '',
+      isFixed: Boolean(tx.isFixed),
       note: tx.note || '',
       amount: tx.amount ? Number(tx.amount).toLocaleString('ko-KR') : '',
     });
@@ -1913,37 +2416,42 @@ ${bulkSmsText.trim()}
   };
 
   return (
-    <div className="min-h-screen bg-[#f8fafc] text-slate-800 pb-24 font-sans">
-      {/* 1. 상단 공통 헤더 & 부부 명의 필터 */}
-      <header className="bg-white/80 backdrop-blur-md border-b border-slate-100 sticky top-0 z-30 shadow-[0_1px_3px_rgba(0,0,0,0.02)]">
-        <div className="max-w-lg mx-auto px-4 py-3 flex flex-col gap-2.5">
+    <div className="min-h-screen bg-[#F2F4F6] text-[#191F28] pb-28">
+      {/* 1. 상단 공통 헤더 & 부부 명의 필터 (신형 미니멀 핀테크 스타일) */}
+      <header className="bg-white/85 backdrop-blur-xl border-b border-slate-200/60 sticky top-0 z-30">
+        <div className="max-w-lg mx-auto px-4 pt-3.5 pb-3 flex flex-col gap-3">
           <div className="flex justify-between items-center">
-            <div className="flex items-center gap-2">
-              <div className="w-7 h-7 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-700 text-white flex items-center justify-center font-black text-sm shadow-sm">
-                집
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-2xl bg-[#191F28] text-white flex items-center justify-center font-black text-xs shadow-sm">
+                <Home size={15} className="text-emerald-400" />
               </div>
-              <h1 className="text-base font-extrabold text-slate-900 tracking-tight">
-                우리 집 자산관리·가계부
-              </h1>
+              <div className="flex flex-col">
+                <h1 className="text-[15px] font-black text-[#191F28] tracking-tight leading-tight">
+                  우리 집 가계부
+                </h1>
+                <span className="text-[10px] font-semibold text-slate-400 leading-tight">
+                  부부 공동 자산 · 소비 관리
+                </span>
+              </div>
             </div>
             <button
               onClick={() => setActiveTab('settings')}
-              className="text-[11px] px-2.5 py-1 bg-slate-100 text-slate-600 font-bold rounded-full flex items-center gap-1.5 hover:bg-slate-200 transition"
+              className="text-[11px] px-2.5 py-1 bg-[#F2F4F6] text-slate-600 font-bold rounded-full flex items-center gap-1.5 hover:bg-slate-200/70 transition"
             >
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
               {syncStatus}
             </button>
           </div>
 
-          <div className="grid grid-cols-4 bg-slate-100 p-1 rounded-2xl text-xs font-bold">
+          <div className="grid grid-cols-4 bg-[#F2F4F6] p-1 rounded-2xl text-xs font-bold">
             {['전체', '남편', '아내', '공동'].map((owner) => (
               <button
                 key={owner}
                 onClick={() => setOwnerFilter(owner)}
                 className={`py-1.5 rounded-xl transition-all ${
                   ownerFilter === owner
-                    ? 'bg-white text-slate-900 shadow-sm font-black'
-                    : 'text-slate-500 hover:text-slate-900'
+                    ? 'bg-white text-[#191F28] shadow-[0_1px_4px_rgba(0,0,0,0.06)] font-extrabold'
+                    : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
                 {owner}
@@ -1958,6 +2466,68 @@ ${bulkSmsText.trim()}
         {/* ==================== 2. 가계부(캘린더) 탭 ==================== */}
         {activeTab === 'calendar' && (
           <div className="flex flex-col gap-4">
+            {/* 🎯 이번 달 남은 예산 & 하루 권장 생활비 배너 */}
+            <div className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(0,0,0,0.03)] border border-slate-100/80 flex flex-col gap-2.5">
+              <div className="flex justify-between items-baseline">
+                <div>
+                  <span className="text-[11px] font-bold text-slate-400 block">
+                    {currentMonth}월 쓴 돈 ({ownerFilter})
+                  </span>
+                  <div className="flex items-baseline gap-1.5 mt-0.5">
+                    <span className="text-xl font-black text-slate-900 tracking-tight">
+                      {dailyBudgetInfo.spent.toLocaleString()}원
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-400">
+                      {dailyBudgetInfo.count}건
+                    </span>
+                  </div>
+                </div>
+                <span
+                  className={`text-[11px] font-extrabold px-2.5 py-1 rounded-full ${
+                    dailyBudgetInfo.remain >= 0
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-red-50 text-red-600'
+                  }`}
+                >
+                  예산의 {dailyBudgetInfo.usedPct}%
+                </span>
+              </div>
+
+              <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    dailyBudgetInfo.remain >= 0
+                      ? 'bg-emerald-500'
+                      : 'bg-red-500'
+                  }`}
+                  style={{ width: `${dailyBudgetInfo.usedPct}%` }}
+                />
+              </div>
+
+              <div className="flex justify-between items-center text-xs">
+                <span className="font-bold text-slate-700">
+                  예산 {(monthlyBudget / 10000).toLocaleString()}만원 중{' '}
+                  <b
+                    className={
+                      dailyBudgetInfo.remain >= 0
+                        ? 'text-emerald-600'
+                        : 'text-red-500'
+                    }
+                  >
+                    {Math.abs(dailyBudgetInfo.remain).toLocaleString()}원{' '}
+                    {dailyBudgetInfo.remain >= 0 ? '남았어요' : '초과했어요'}
+                  </b>
+                </span>
+              </div>
+              {!dailyBudgetInfo.isPastMonth && dailyBudgetInfo.remainDays > 0 && (
+                <span className="text-[11px] font-semibold text-slate-400 -mt-1">
+                  {dailyBudgetInfo.remain > 0
+                    ? `남은 ${dailyBudgetInfo.remainDays}일, 하루 ${dailyBudgetInfo.dailyAllowance.toLocaleString()}원씩 쓰면 딱 맞아요`
+                    : `남은 ${dailyBudgetInfo.remainDays}일 동안 지출을 줄여보세요`}
+                </span>
+              )}
+            </div>
+
             {/* 🔍 스마트 내역 검색 & 원터치 필터 바 */}
             <div className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(0,0,0,0.03)] border border-slate-100/80 flex flex-col gap-3">
               <div className="relative flex items-center">
@@ -2393,14 +2963,20 @@ ${bulkSmsText.trim()}
                             <span className="text-xs font-extrabold text-slate-900 truncate">
                               {t.memo || t.category}
                             </span>
+                            {t.isFixed && (
+                              <span className="text-[9px] bg-blue-50 text-blue-700 font-bold px-1.5 py-0.5 rounded">
+                                고정비
+                              </span>
+                            )}
                             {t.isSpecial && (
                               <span className="text-[9px] bg-amber-50 text-amber-700 font-bold px-1.5 py-0.5 rounded">
-                                용돈/특별
+                                비정기/특별
                               </span>
                             )}
                           </div>
                           <span className="text-[11px] text-gray-400 font-medium truncate">
                             {t.category}
+                            {t.paymentMethod ? ` · ${t.paymentMethod}` : ''}
                             {t.note ? ` · ${t.note}` : ''}
                           </span>
                         </div>
@@ -2436,562 +3012,902 @@ ${bulkSmsText.trim()}
           </div>
         )}
 
-        {/* ==================== 3. 월간 리포트 탭 ==================== */}
+        {/* ==================== 3. 월간 리포트 탭 (신형 3단 서브탭 구조) ==================== */}
         {activeTab === 'report' && (
           <div className="flex flex-col gap-4">
-            {/* 상단 헤더 & 용돈·특별지출 토글 & 이미지 출력 */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex justify-between items-center">
-              <div>
-                <div className="flex items-center gap-1.5">
+            {/* 상단 월 선택 & 3단 서브탭 컨트롤 */}
+            <div className="bg-white rounded-[26px] p-4 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
+              <div className="flex justify-between items-center">
+                <div className="flex items-center gap-2">
                   <button
                     onClick={handlePrevMonth}
-                    className="text-gray-400 hover:text-emerald-700"
+                    className="w-7 h-7 rounded-full bg-[#F2F4F6] hover:bg-slate-200 flex items-center justify-center text-slate-600 transition"
                   >
-                    <ChevronLeft size={14} />
+                    <ChevronLeft size={15} />
                   </button>
-                  <span className="text-[11px] font-bold text-emerald-700">
+                  <span className="text-[15px] font-black text-[#191F28] tracking-tight">
                     {currentYear}년 {currentMonth}월
                   </span>
                   <button
                     onClick={handleNextMonth}
-                    className="text-gray-400 hover:text-emerald-700"
+                    className="w-7 h-7 rounded-full bg-[#F2F4F6] hover:bg-slate-200 flex items-center justify-center text-slate-600 transition"
                   >
-                    <ChevronRight size={14} />
+                    <ChevronRight size={15} />
+                  </button>
+                  {(currentYear !== todayInfo.year || currentMonth !== todayInfo.month) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCurrentYear(todayInfo.year);
+                        setCurrentMonth(todayInfo.month);
+                      }}
+                      className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition"
+                    >
+                      이번 달
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="flex items-center gap-1.5 cursor-pointer text-[11px] font-bold text-slate-500">
+                    <span>특별 포함</span>
+                    <input
+                      type="checkbox"
+                      checked={includeSpecial}
+                      onChange={(e) => setIncludeSpecial(e.target.checked)}
+                      className="accent-emerald-600 w-3.5 h-3.5"
+                    />
+                  </label>
+                  <button
+                    onClick={() => window.print()}
+                    className="text-[11px] bg-[#F2F4F6] text-slate-600 px-2.5 py-1 rounded-xl font-bold flex items-center gap-1 hover:bg-slate-200/80 transition"
+                  >
+                    <Download size={12} /> 인쇄
                   </button>
                 </div>
-                <h2 className="text-lg font-black text-gray-900">
-                  월간 소비 리포트
-                </h2>
               </div>
-              <div className="flex items-center gap-3">
-                <label className="flex items-center gap-1.5 cursor-pointer text-xs font-bold text-gray-600">
-                  <span>용돈·특별지출 포함</span>
-                  <input
-                    type="checkbox"
-                    checked={includeSpecial}
-                    onChange={(e) => setIncludeSpecial(e.target.checked)}
-                    className="accent-emerald-600 w-4 h-4"
-                  />
-                </label>
-                <button
-                  onClick={() => window.print()}
-                  className="text-xs bg-slate-100 text-emerald-700 px-2.5 py-1.5 rounded-xl font-bold flex items-center gap-1 hover:bg-slate-200"
-                >
-                  <Download size={13} /> 출력
-                </button>
+
+              {/* 알약형 3단 리포트 서브탭 */}
+              <div className="grid grid-cols-3 bg-[#F2F4F6] p-1 rounded-2xl text-xs font-bold">
+                {[
+                  { id: 'summary', label: '소비 결산' },
+                  { id: 'fixed', label: '고정비·비정기' },
+                  { id: 'tax', label: '연말정산·자산' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setReportSubTab(tab.id)}
+                    className={`py-2 rounded-xl transition-all ${
+                      reportSubTab === tab.id
+                        ? 'bg-white text-[#191F28] shadow-[0_1px_4px_rgba(0,0,0,0.06)] font-extrabold'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
               </div>
             </div>
 
-            {/* 2x2 요약 카드 (실제 전월 대비 증감률 반영) */}
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
-                <span className="text-[11px] text-gray-400 font-bold block">
-                  이번 달 수입
-                </span>
-                <span className="text-base font-black text-emerald-600">
-                  +{reportIncome.toLocaleString()}원
-                </span>
-              </div>
-              <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
-                <span className="text-[11px] text-gray-400 font-bold block">
-                  이번 달 지출{' '}
-                  {momChangePct !== null
-                    ? `(전월비 ${momChangePct >= 0 ? '+' : ''}${momChangePct.toFixed(
-                        1
-                      )}%)`
-                    : '(전월 내역 없음)'}
-                </span>
-                <span className="text-base font-black text-red-500">
-                  -{reportExpense.toLocaleString()}원
-                </span>
-              </div>
-              <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
-                <span className="text-[11px] text-gray-400 font-bold block">
-                  저축률 (%)
-                </span>
-                <span className="text-base font-black text-emerald-700">
-                  {savingsRate.toFixed(1)}%
-                </span>
-              </div>
-              <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
-                <span className="text-[11px] text-gray-400 font-bold block">
-                  수입 - 지출 (순저축)
-                </span>
-                <span className="text-base font-black text-gray-900">
-                  {(reportIncome - reportExpense).toLocaleString()}원
-                </span>
-              </div>
-            </div>
-
-            {/* ★ [요청 기능] 월간 리포트 상단: 금융자산(주식·ETF) 전월 대비 손익 요약 카드 & 종목별 아코디언 */}
-            <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-emerald-950 text-white rounded-3xl p-5 shadow-lg border border-slate-800/80 flex flex-col gap-3">
-              <div className="flex justify-between items-center">
-                <div className="flex items-center gap-1.5">
-                  <TrendingUp size={16} className="text-emerald-400" />
-                  <span className="text-xs font-black text-white">📈 금융자산(주식·ETF) 전월 대비 변동</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => syncRealTimeStockPrices(false)}
-                    disabled={isStockSyncing}
-                    className="text-[11px] bg-white/10 hover:bg-white/20 text-emerald-300 font-bold px-2 py-1 rounded-full transition flex items-center gap-1 disabled:opacity-40"
-                  >
-                    <RefreshCw size={12} className={isStockSyncing ? 'animate-spin' : ''} />
-                    {isStockSyncing ? '조회중' : '시세 갱신'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsStockDetailOpen(!isStockDetailOpen)}
-                    className="text-[11px] bg-white/10 hover:bg-white/20 text-emerald-300 font-bold px-2.5 py-1 rounded-full transition flex items-center gap-1"
-                  >
-                    {isStockDetailOpen ? '종목별 닫기 ▲' : '종목별 상세 보기 ▼'}
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex justify-between items-end pt-0.5">
-                <div>
-                  <span className="text-[10px] text-slate-400 block font-medium">지난달 대비 평가손익</span>
-                  <span className={`text-xl font-black tracking-tight ${stockMonthDiff >= 0 ? 'text-emerald-400' : 'text-blue-400'}`}>
-                    {stockMonthDiff >= 0 ? '+' : ''}{(stockMonthDiff / 10000).toFixed(1)}만원 ({stockMonthDiffRate >= 0 ? '+' : ''}{stockMonthDiffRate.toFixed(1)}%)
-                  </span>
-                </div>
-                <div className="text-right">
-                  <span className="text-[10px] text-slate-400 block font-medium">주식 총 평가금액</span>
-                  <span className="text-sm font-extrabold text-white">
-                    {Math.round(stocks.reduce((acc, s) => acc + (s.shares || 0) * (s.currentPrice || s.avgPrice || 0), 0) / 10000).toLocaleString()}만원
-                  </span>
-                </div>
-              </div>
-
-              {/* 보유 종목별 아코디언 테이블 */}
-              {isStockDetailOpen && (
-                <div className="mt-2 pt-2.5 border-t border-white/20 flex flex-col gap-1.5">
-                  <div className="flex justify-between items-center text-[10px] text-emerald-200 font-bold px-1">
-                    <span>보유 종목명 (수량)</span>
-                    <span>전월가 대비 등락 (손익)</span>
+            {/* ==================== [서브탭 1] 소비 결산 ==================== */}
+            {reportSubTab === 'summary' && (
+              <div className="flex flex-col gap-4">
+                {/* 1) 이번 달 부부 결산 히어로 카드 */}
+                <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-4">
+                  <div className="flex justify-between items-start">
+                    <div>
+                      <span className="text-xs font-bold text-slate-400 block">
+                        {currentMonth}월 순저축 (남는 돈)
+                      </span>
+                      <span
+                        className={`text-[26px] font-black tracking-tight block mt-0.5 ${
+                          expenseStructure.netSurplus >= 0
+                            ? 'text-[#191F28]'
+                            : 'text-rose-500'
+                        }`}
+                      >
+                        {expenseStructure.netSurplus >= 0 ? '+' : '-'}
+                        {Math.abs(expenseStructure.netSurplus).toLocaleString()}원
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-extrabold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700">
+                      저축률 {savingsRate.toFixed(1)}%
+                    </span>
                   </div>
-                  {stocks.map((st) => {
-                    const prevPrice = getStockPrevPrice(st);
-                    const hasPrev = typeof prevPrice === 'number' && prevPrice > 0;
-                    const diff = hasPrev && st.currentPrice ? (st.currentPrice - prevPrice) * (st.shares || 0) : null;
-                    const rate = hasPrev && st.currentPrice ? ((st.currentPrice - prevPrice) / prevPrice) * 100 : null;
-                    return (
-                      <div key={st.id} className="flex justify-between items-center text-xs bg-black/25 px-2.5 py-2 rounded-xl border border-white/10">
-                        <div>
-                          <span className="font-bold text-white block">{st.name}</span>
-                          <span className="text-[10px] text-emerald-200 font-medium">
-                            {st.shares}주 보유 {hasPrev ? `· 전월 ${prevPrice.toLocaleString()}원` : '· 전월가 조회 중'}
+
+                  {/* 수입 / 지출 2단 요약 */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="bg-[#F8FAFC] rounded-2xl p-3.5">
+                      <span className="text-[11px] font-bold text-slate-400 block">
+                        총수입
+                      </span>
+                      <span className="text-[15px] font-black text-emerald-600 block mt-0.5">
+                        +{reportIncome.toLocaleString()}원
+                      </span>
+                    </div>
+                    <div className="bg-[#F8FAFC] rounded-2xl p-3.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-slate-400">
+                          순수 지출
+                        </span>
+                        {momChangePct !== null && (
+                          <span
+                            className={`text-[10px] font-extrabold ${
+                              momChangePct > 0 ? 'text-rose-500' : 'text-blue-500'
+                            }`}
+                          >
+                            전월비 {momChangePct >= 0 ? '+' : ''}
+                            {momChangePct.toFixed(0)}%
                           </span>
-                        </div>
-                        <div className="text-right">
-                          {hasPrev && diff !== null ? (
-                            <>
-                              <span className={`font-black text-xs block ${diff >= 0 ? 'text-emerald-300' : 'text-blue-300'}`}>
-                                {diff >= 0 ? '+' : ''}{(diff / 10000).toFixed(1)}만원 ({rate >= 0 ? '+' : ''}{rate.toFixed(1)}%)
-                              </span>
-                              <span className="text-[9px] text-white/60">
-                                현재 {st.currentPrice?.toLocaleString()}원
-                              </span>
-                            </>
-                          ) : (
-                            <span className="text-[11px] text-white/70 font-medium">
-                              현재 {st.currentPrice ? `${st.currentPrice.toLocaleString()}원` : '시세 조회 중'}
+                        )}
+                      </div>
+                      <span className="text-[15px] font-black text-rose-500 block mt-0.5">
+                        -{reportExpense.toLocaleString()}원
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 고정비 / 변동비 / 비정기 3단 바 */}
+                  <div className="grid grid-cols-3 gap-2 pt-1 border-t border-slate-100">
+                    <div className="pt-2">
+                      <span className="text-[10px] font-bold text-slate-400 block">
+                        고정비
+                      </span>
+                      <span className="text-xs font-black text-[#191F28] block mt-0.5">
+                        {expenseStructure.fixedTotal.toLocaleString()}원
+                      </span>
+                    </div>
+                    <div className="pt-2">
+                      <span className="text-[10px] font-bold text-slate-400 block">
+                        변동 생활비
+                      </span>
+                      <span className="text-xs font-black text-[#191F28] block mt-0.5">
+                        {expenseStructure.variableTotal.toLocaleString()}원
+                      </span>
+                    </div>
+                    <div className="pt-2">
+                      <span className="text-[10px] font-bold text-slate-400 block">
+                        비정기·특별
+                      </span>
+                      <span className="text-xs font-black text-[#191F28] block mt-0.5">
+                        {expenseStructure.irregularTotal.toLocaleString()}원
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 2) 카테고리별 소비 비율 도넛 카드 */}
+                <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-4">
+                  <div className="flex justify-between items-center">
+                    <span className="text-sm font-black text-[#191F28] flex items-center gap-2">
+                      <span className="w-6 h-6 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                        <PieChart size={14} />
+                      </span>
+                      카테고리별 지출 비중
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-400">
+                      {categoryBreakdown.length}개 항목
+                    </span>
+                  </div>
+
+                  {categoryBreakdown.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-400 font-medium">
+                      이번 달 지출 내역이 아직 없습니다.
+                    </div>
+                  ) : (
+                    <div className="flex flex-col sm:flex-row items-center gap-5 py-1">
+                      <div className="relative w-36 h-36 flex items-center justify-center shrink-0">
+                        <svg viewBox="0 0 42 42" className="w-full h-full -rotate-90">
+                          <circle
+                            cx="21"
+                            cy="21"
+                            r="15.9155"
+                            fill="transparent"
+                            stroke="#F2F4F6"
+                            strokeWidth="6"
+                          />
+                          {categoryBreakdown.map((item) => (
+                            <circle
+                              key={item.cat}
+                              cx="21"
+                              cy="21"
+                              r="15.9155"
+                              fill="transparent"
+                              stroke={item.color}
+                              strokeWidth="6"
+                              strokeDasharray={`${item.exactPct} ${100 - item.exactPct}`}
+                              strokeDashoffset={-item.startPct}
+                            />
+                          ))}
+                        </svg>
+                        <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-2">
+                          <span className="text-[10px] text-slate-400 font-bold">
+                            총지출
+                          </span>
+                          <span className="text-sm font-black text-[#191F28]">
+                            {Math.round(reportExpense / 10000).toLocaleString()}만
+                          </span>
+                          {categoryBreakdown[0] && (
+                            <span className="text-[9px] font-extrabold text-emerald-600 mt-0.5">
+                              {categoryBreakdown[0].cat} {categoryBreakdown[0].pct}%
                             </span>
                           )}
                         </div>
                       </div>
+
+                      <div className="flex-1 w-full flex flex-col gap-2.5">
+                        {categoryBreakdown.map((item) => (
+                          <div
+                            key={item.cat}
+                            className="flex items-center justify-between text-xs"
+                          >
+                            <div className="flex items-center gap-2">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: item.color }}
+                              />
+                              <span className="font-bold text-slate-700">
+                                {item.cat}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2.5">
+                              <span className="text-slate-500 font-semibold text-[11px]">
+                                {item.amt.toLocaleString()}원
+                              </span>
+                              <span className="font-black text-[#191F28] w-9 text-right">
+                                {item.pct}%
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* 3) 6개월 월별 소비·수입 비교 (앞뒤 자유 이동 + 클릭 시 범위 고정!) */}
+                <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-sm font-black text-[#191F28] flex items-center gap-2">
+                      <span className="w-6 h-6 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
+                        <BarChart2 size={14} />
+                      </span>
+                      6개월 수입·지출 비교
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => shiftChartWindow(-3)}
+                        className="w-6 h-6 rounded-lg bg-[#F2F4F6] hover:bg-slate-200 flex items-center justify-center text-slate-600 transition"
+                        title="이전 3개월 보기"
+                      >
+                        <ChevronLeft size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChartEndYear(todayInfo.year);
+                          setChartEndMonth(todayInfo.month);
+                          setCurrentYear(todayInfo.year);
+                          setCurrentMonth(todayInfo.month);
+                        }}
+                        className="text-[10px] font-bold px-2 py-1 rounded-lg bg-[#F2F4F6] hover:bg-slate-200 text-slate-600 transition"
+                      >
+                        최근
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => shiftChartWindow(3)}
+                        className="w-6 h-6 rounded-lg bg-[#F2F4F6] hover:bg-slate-200 flex items-center justify-center text-slate-600 transition"
+                        title="다음 3개월 보기"
+                      >
+                        <ChevronRight size={13} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const maxVal = Math.max(
+                      100000,
+                      ...sixMonthTrend.map((m) => Math.max(m.income, m.expense))
                     );
-                  })}
-                </div>
-              )}
-            </div>
+                    return (
+                      <div className="grid grid-cols-6 gap-1.5 pt-4 pb-2 px-2 bg-[#F8FAFC] rounded-2xl">
+                        {sixMonthTrend.map((item) => {
+                          const incHeight = Math.round((item.income / maxVal) * 78);
+                          const expHeight = Math.round((item.expense / maxVal) * 78);
+                          return (
+                            <div
+                              key={`${item.year}-${item.month}`}
+                              onClick={() => {
+                                setCurrentYear(item.year);
+                                setCurrentMonth(item.month);
+                              }}
+                              className={`flex flex-col items-center cursor-pointer rounded-xl py-1.5 px-1 transition-all ${
+                                item.isCurrent
+                                  ? 'bg-white shadow-[0_2px_8px_rgba(15,23,42,0.08)] ring-1 ring-[#191F28]/15'
+                                  : 'hover:bg-white/70'
+                              }`}
+                            >
+                              <div className="h-24 flex items-end gap-1">
+                                <div
+                                  title={`수입: ${item.income.toLocaleString()}원`}
+                                  className="w-2.5 bg-emerald-500 rounded-t-md transition-all"
+                                  style={{ height: `${Math.max(4, incHeight)}px` }}
+                                />
+                                <div
+                                  title={`지출: ${item.expense.toLocaleString()}원`}
+                                  className="w-2.5 bg-rose-400 rounded-t-md transition-all"
+                                  style={{ height: `${Math.max(4, expHeight)}px` }}
+                                />
+                              </div>
+                              <span
+                                className={`text-[11px] mt-1.5 font-extrabold ${
+                                  item.isCurrent ? 'text-[#191F28]' : 'text-slate-400'
+                                }`}
+                              >
+                                {item.label}
+                              </span>
+                              <span className="text-[9px] text-slate-400 font-bold">
+                                {item.expense > 0
+                                  ? `${Math.round(item.expense / 10000)}만`
+                                  : '-'}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
 
-            {/* 3) 카테고리별 소비 비중 원형(도넛) 그래프 카드 */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex flex-col gap-4">
-              <div className="flex justify-between items-center">
-                <span className="text-xs font-extrabold text-gray-800 flex items-center gap-1.5">
-                  <PieChart size={15} className="text-emerald-700" />
-                  카테고리별 소비 비율 (원형 그래프)
-                </span>
-                <span className="text-[11px] font-bold text-gray-400">
-                  총 {categoryBreakdown.length}개 영역
-                </span>
-              </div>
-
-              {categoryBreakdown.length === 0 ? (
-                <div className="py-8 text-center text-xs text-gray-400 font-medium">
-                  이번 달 지출 내역이 아직 없습니다.
+                  <div className="flex justify-between items-center text-[10px] text-slate-400 font-semibold px-1">
+                    <span>막대를 누르면 해당 월 상세를 바로 볼 수 있어요</span>
+                    <div className="flex items-center gap-2.5">
+                      <span className="flex items-center gap-1 text-emerald-600 font-bold">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500"></span>수입
+                      </span>
+                      <span className="flex items-center gap-1 text-rose-500 font-bold">
+                        <span className="w-2 h-2 rounded-full bg-rose-400"></span>지출
+                      </span>
+                    </div>
+                  </div>
                 </div>
-              ) : (
-                <div className="flex flex-col sm:flex-row items-center gap-5 py-1">
-                  {/* 도넛형 SVG 차트 */}
-                  <div className="relative w-40 h-40 flex items-center justify-center shrink-0">
-                    <svg
-                      viewBox="0 0 42 42"
-                      className="w-full h-full -rotate-90"
+
+                {/* 4) AI 소비 심층 분석 (최신 공식 Gemini 2.5 Flash 연동) */}
+                <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3">
+                  <div className="flex justify-between items-center">
+                    <span className="text-sm font-black text-[#191F28] flex items-center gap-2">
+                      <span className="w-6 h-6 rounded-lg bg-slate-900 text-emerald-400 flex items-center justify-center">
+                        <Sparkles size={13} />
+                      </span>
+                      AI 소비 심층 진단
+                    </span>
+                    <button
+                      onClick={fetchAiReport}
+                      disabled={isAiLoading}
+                      className="px-3 py-1.5 bg-[#191F28] text-white hover:bg-slate-800 active:scale-[0.98] transition rounded-xl text-[11px] font-bold disabled:opacity-50"
                     >
-                      <circle
-                        cx="21"
-                        cy="21"
-                        r="15.9155"
-                        fill="transparent"
-                        stroke="#f1f5f9"
-                        strokeWidth="6"
-                      />
-                      {categoryBreakdown.map((item) => (
-                        <circle
-                          key={item.cat}
-                          cx="21"
-                          cy="21"
-                          r="15.9155"
-                          fill="transparent"
-                          stroke={item.color}
-                          strokeWidth="6"
-                          strokeDasharray={`${item.exactPct} ${
-                            100 - item.exactPct
-                          }`}
-                          strokeDashoffset={-item.startPct}
-                        />
-                      ))}
-                    </svg>
-                    <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-2">
-                      <span className="text-[10px] text-gray-400 font-bold">
-                        총지출
+                      {isAiLoading ? '분석 중...' : '실시간 AI 분석'}
+                    </button>
+                  </div>
+                  {!getGeminiApiKey() && (
+                    <div className="bg-amber-50/80 border border-amber-200/70 rounded-2xl p-3 flex justify-between items-center gap-2">
+                      <span className="text-[11px] font-bold text-amber-900">
+                        실시간 AI 분석을 쓰려면 Gemini API 키 연결이 필요해요.
                       </span>
-                      <span className="text-xs font-black text-gray-900">
-                        {(reportExpense / 10000).toFixed(0)}만원
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('settings')}
+                        className="text-[11px] bg-white text-amber-900 border border-amber-300 px-2.5 py-1 rounded-xl font-extrabold shrink-0 hover:bg-amber-100 transition"
+                      >
+                        키 입력하기
+                      </button>
+                    </div>
+                  )}
+                  {aiReport ? (
+                    <div className="text-xs text-slate-700 leading-relaxed font-medium whitespace-pre-line bg-[#F8FAFC] p-4 rounded-2xl">
+                      {aiReport}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-500 leading-relaxed font-medium bg-[#F8FAFC] p-3.5 rounded-2xl">
+                      현재 <b className="text-[#191F28]">{categoryBreakdown[0]?.cat || '식비'}</b> 비중이 전체 지출의{' '}
+                      <b className="text-[#191F28]">{categoryBreakdown[0]?.pct || 0}%</b>로 가장 높습니다. 위 버튼을 누르면 실제 가계부 수치를 바탕으로 맞춤 진단을 생성합니다.
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* ==================== [서브탭 2] 고정비 · 비정기 ==================== */}
+            {reportSubTab === 'fixed' && (
+              <div className="flex flex-col gap-4">
+                {/* 고정비 점검 & 매달 고정비 원클릭 등록 */}
+                <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
+                  <div className="flex justify-between items-start gap-2">
+                    <div>
+                      <span className="text-xs font-bold text-slate-400 block">
+                        {currentMonth}월 고정비 점검
                       </span>
-                      {categoryBreakdown[0] && (
-                        <span className="text-[9px] font-extrabold text-emerald-700 mt-0.5">
-                          1위 {categoryBreakdown[0].cat} (
-                          {categoryBreakdown[0].pct}%)
+                      <div className="flex items-baseline gap-2 mt-0.5">
+                        <span className="text-xl font-black text-[#191F28]">
+                          {expenseStructure.fixedTotal.toLocaleString()}원
                         </span>
+                        <span className="text-xs font-extrabold text-emerald-600">
+                          {expenseStructure.fixedRatio !== null
+                            ? `수입의 ${expenseStructure.fixedRatio.toFixed(1)}%`
+                            : '수입 미입력'}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setFixedModal({ open: true, item: null })}
+                        className="text-[11px] bg-[#F2F4F6] hover:bg-slate-200 text-slate-700 px-2.5 py-1.5 rounded-xl font-bold transition"
+                      >
+                        + 고정비 등록
+                      </button>
+                      {fixedExpenses.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleApplyFixedExpensesToMonth}
+                          className="text-[11px] bg-[#191F28] hover:bg-slate-800 text-white px-2.5 py-1.5 rounded-xl font-bold transition"
+                        >
+                          {currentMonth}월 일괄반영
+                        </button>
                       )}
                     </div>
                   </div>
 
-                  {/* 오른쪽 카테고리 범례 및 비율 리스트 */}
-                  <div className="flex-1 w-full flex flex-col gap-2">
-                    {categoryBreakdown.map((item) => (
-                      <div
-                        key={item.cat}
-                        className="flex items-center justify-between text-xs"
-                      >
-                        <div className="flex items-center gap-2">
-                          <span
-                            className="w-2.5 h-2.5 rounded-full shrink-0"
-                            style={{ backgroundColor: item.color }}
-                          />
-                          <span className="font-bold text-gray-700">
-                            {item.cat}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-gray-500 font-semibold text-[11px]">
-                            {item.amt.toLocaleString()}원
-                          </span>
-                          <span className="font-black text-gray-900 w-10 text-right">
-                            {item.pct}%
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 추천 1) 최근 6개월 월별 수입·지출 비교 막대그래프 */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex flex-col gap-3">
-              <div className="flex justify-between items-center">
-                <span className="text-xs font-extrabold text-gray-800 flex items-center gap-1.5">
-                  <BarChart2 size={15} className="text-emerald-700" />
-                  최근 6개월 월별 소비·수입 비교
-                </span>
-                <div className="flex items-center gap-3 text-[10px] font-bold">
-                  <span className="flex items-center gap-1 text-emerald-600">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                    수입
-                  </span>
-                  <span className="flex items-center gap-1 text-red-500">
-                    <span className="w-2 h-2 rounded-full bg-red-400"></span>
-                    지출
-                  </span>
-                </div>
-              </div>
-
-              {(() => {
-                const maxVal = Math.max(
-                  100000,
-                  ...sixMonthTrend.map((m) => Math.max(m.income, m.expense))
-                );
-                return (
-                  <div className="grid grid-cols-6 gap-2 pt-4 pb-1 px-2 bg-[#f8fbfa] rounded-xl border border-gray-100">
-                    {sixMonthTrend.map((item) => {
-                      const incHeight = Math.round(
-                        (item.income / maxVal) * 80
-                      );
-                      const expHeight = Math.round(
-                        (item.expense / maxVal) * 80
-                      );
-                      return (
+                  {expenseStructure.fixedItems.length === 0 ? (
+                    <div className="text-xs text-slate-400 font-medium bg-[#F8FAFC] rounded-2xl p-4 text-center">
+                      이번 달 고정비 지출이 없습니다. 내역 입력 시 &apos;매달 나가는 고정비&apos;를 체크하거나 상단에서 고정비를 등록해 보세요.
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-2">
+                      {expenseStructure.fixedItems.map((fi) => (
                         <div
-                          key={`${item.year}-${item.month}`}
-                          onClick={() => {
-                            setCurrentYear(item.year);
-                            setCurrentMonth(item.month);
-                          }}
-                          className={`flex flex-col items-center cursor-pointer rounded-lg p-1 transition ${
-                            item.isCurrent
-                              ? 'bg-slate-100 ring-1 ring-emerald-600/30'
-                              : 'hover:bg-gray-100'
-                          }`}
+                          key={fi.id}
+                          className="flex justify-between items-center text-xs px-3.5 py-2.5 bg-[#F8FAFC] rounded-2xl"
                         >
-                          <div className="h-24 flex items-end gap-1">
-                            <div
-                              title={`수입: ${item.income.toLocaleString()}원`}
-                              className="w-2.5 bg-emerald-500 rounded-t transition-all"
-                              style={{ height: `${Math.max(4, incHeight)}px` }}
-                            />
-                            <div
-                              title={`지출: ${item.expense.toLocaleString()}원`}
-                              className="w-2.5 bg-red-400 rounded-t transition-all"
-                              style={{ height: `${Math.max(4, expHeight)}px` }}
-                            />
+                          <span className="font-bold text-slate-800 truncate">
+                            {fi.name}
+                          </span>
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <span className="font-black text-[#191F28]">
+                              {fi.amount.toLocaleString()}원
+                            </span>
+                            {fi.incomePct !== null && (
+                              <span className="text-[10px] font-bold text-slate-400 w-14 text-right">
+                                수입의 {fi.incomePct.toFixed(0)}%
+                              </span>
+                            )}
                           </div>
-                          <span
-                            className={`text-[10px] mt-1.5 font-extrabold ${
-                              item.isCurrent
-                                ? 'text-emerald-700'
-                                : 'text-gray-500'
-                            }`}
-                          >
-                            {item.label}
-                          </span>
-                          <span className="text-[9px] text-gray-400 font-bold">
-                            {item.expense > 0
-                              ? `${Math.round(item.expense / 10000)}만`
-                              : '0'}
-                          </span>
                         </div>
-                      );
-                    })}
-                  </div>
-                );
-              })()}
-            </div>
-
-            {/* 생활 지출 목표 프로그레스 바 */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex flex-col gap-3">
-              <div className="flex justify-between items-center">
-                <span className="text-xs font-extrabold text-gray-800">
-                  생활 지출 목표 ({monthlyBudget.toLocaleString()}원)
-                </span>
-                <span className="text-xs font-black text-emerald-700">
-                  남은 예산: {Math.max(0, remainingBudget).toLocaleString()}원
-                </span>
-              </div>
-              <div className="w-full h-3.5 bg-gray-100 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-emerald-600 rounded-full transition-all"
-                  style={{ width: `${budgetProgress}%` }}
-                />
-              </div>
-              <div className="bg-slate-100 text-emerald-700 px-3 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between">
-                <span>
-                  🎯 목표 예산보다{' '}
-                  <b>{Math.abs(remainingBudget).toLocaleString()}원</b>{' '}
-                  {remainingBudget >= 0 ? '여유 있습니다!' : '초과 사용 중!'}
-                </span>
-                <span>{budgetProgress}%</span>
-              </div>
-            </div>
-
-            {/* ★ [요청 위치] 최근 6개월 순자산 변동 추이 차트 (AI 코멘트 바로 위 위치) */}
-            <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-emerald-950 text-white rounded-3xl p-5 shadow-xl border border-slate-800/80 flex flex-col gap-3.5">
-              <div className="flex justify-between items-start">
-                <div>
-                  <span className="text-[10px] uppercase tracking-wider text-slate-400 font-extrabold block">
-                    Asset Growth Trend
-                  </span>
-                  <h3 className="text-sm font-black text-white flex items-center gap-1.5 mt-0.5">
-                    📈 순자산 성장 흐름 & 자산 변동
-                  </h3>
-                </div>
-                <div className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/20 px-2.5 py-0.5 rounded-full text-[11px] font-black">
-                  총 순자산 {Math.round(netWorth / 10000).toLocaleString()}만원
-                </div>
-              </div>
-
-              {/* 전월비 순자산 및 주식 손익 요약 */}
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="bg-white/10 backdrop-blur-sm rounded-xl p-2.5 flex flex-col justify-between border border-white/10">
-                  <span className="text-[10px] text-emerald-200 font-bold">전월비 순자산 변화</span>
-                  <span className="font-black text-white text-sm mt-1">
-                    {latestNetDiff >= 0 ? `+${(latestNetDiff / 10000).toFixed(0)}만원 🚀` : `-${Math.abs(latestNetDiff / 10000).toFixed(0)}만원`}
-                  </span>
-                </div>
-
-                <div className="bg-white/10 backdrop-blur-sm rounded-xl p-2.5 flex flex-col justify-between border border-white/10">
-                  <span className="text-[10px] text-emerald-200 font-bold">주식자산 전월비 변동</span>
-                  <span className={`font-black text-sm mt-1 ${stockMonthDiff >= 0 ? 'text-emerald-300' : 'text-blue-300'}`}>
-                    {stockMonthDiff >= 0 ? '+' : ''}{(stockMonthDiff / 10000).toFixed(1)}만원 ({stockMonthDiffRate >= 0 ? '+' : ''}{stockMonthDiffRate.toFixed(1)}%)
-                  </span>
-                </div>
-              </div>
-
-              {/* 토스/뱅크샐러드 스타일 곡선(Bezier) + 에메랄드 그라데이션 차트 + 인터랙티브 툴팁 */}
-              {(() => {
-                const minNet = Math.min(...netWorthTrend.map((n) => n.netWorth));
-                const maxNet = Math.max(...netWorthTrend.map((n) => n.netWorth));
-                const range = Math.max(100000, maxNet - minNet);
-
-                // 6개 포인트 (x, y) 좌표 계산 (viewBox: 0 0 320 120)
-                const pts = netWorthTrend.map((item, i) => {
-                  const x = 25 + i * 54;
-                  const ratio = range > 0 ? (item.netWorth - minNet) / range : 0.5;
-                  const y = 90 - ratio * 60; // y 범위: 30 ~ 90
-                  return { ...item, x, y, idx: i };
-                });
-
-                // 부드러운 Cubic Bezier 곡선 경로 생성
-                const pathD = pts.reduce((acc, p, i, a) => {
-                  if (i === 0) return `M ${p.x} ${p.y}`;
-                  const prev = a[i - 1];
-                  const cx1 = prev.x + (p.x - prev.x) / 2;
-                  const cy1 = prev.y;
-                  const cx2 = prev.x + (p.x - prev.x) / 2;
-                  const cy2 = p.y;
-                  return `${acc} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${p.x} ${p.y}`;
-                }, '');
-
-                const areaD = `${pathD} L ${pts[pts.length - 1].x} 110 L ${pts[0].x} 110 Z`;
-                const curSel = pts[selectedTrendIndex] || pts[pts.length - 1];
-
-                return (
-                  <div className="bg-black/20 rounded-xl p-3 flex flex-col gap-1 border border-white/10">
-                    {/* 터치/클릭 시 반응하는 상세 정보 말풍선(툴팁 바) */}
-                    <div className="bg-emerald-950/60 border border-emerald-400/30 rounded-lg px-3 py-1.5 flex justify-between items-center text-xs">
-                      <span className="font-extrabold text-emerald-300">
-                        📌 {curSel.label} 순자산:
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <span className="font-black text-white text-sm">
-                          {curSel.netWorth.toLocaleString()}원
-                        </span>
-                        <span className="text-[10px] text-emerald-200/90 font-medium">
-                          (잉여금 {curSel.surplus >= 0 ? '+' : ''}{(curSel.surplus / 10000).toFixed(0)}만)
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* 곡선 SVG 그래픽 영역 */}
-                    <div className="relative w-full h-32 pt-2">
-                      <svg viewBox="0 0 320 120" className="w-full h-full overflow-visible">
-                        <defs>
-                          <linearGradient id="emeraldAreaGradMain" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="#34d399" stopOpacity="0.4" />
-                            <stop offset="100%" stopColor="#34d399" stopOpacity="0.0" />
-                          </linearGradient>
-                        </defs>
-
-                        {/* 가로 보조선 */}
-                        <line x1="15" y1="30" x2="305" y2="30" stroke="rgba(255,255,255,0.08)" strokeDasharray="3 3" />
-                        <line x1="15" y1="60" x2="305" y2="60" stroke="rgba(255,255,255,0.08)" strokeDasharray="3 3" />
-                        <line x1="15" y1="90" x2="305" y2="90" stroke="rgba(255,255,255,0.08)" strokeDasharray="3 3" />
-
-                        {/* 부드러운 그라데이션 영역 */}
-                        <path d={areaD} fill="url(#emeraldAreaGradMain)" />
-
-                        {/* 메인 에메랄드 곡선 라인 */}
-                        <path d={pathD} fill="none" stroke="#34d399" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-
-                        {/* 각 월별 포인트 (터치/클릭 지원) */}
-                        {pts.map((p) => {
-                          const isSelected = selectedTrendIndex === p.idx;
-                          return (
-                            <g
-                              key={p.idx}
-                              className="cursor-pointer"
-                              onClick={() => setSelectedTrendIndex(p.idx)}
-                            >
-                              <circle cx={p.x} cy={p.y} r="14" fill="transparent" />
-                              {isSelected && (
-                                <circle cx={p.x} cy={p.y} r="8" fill="rgba(52, 211, 153, 0.3)" />
-                              )}
-                              <circle
-                                cx={p.x}
-                                cy={p.y}
-                                r={isSelected ? '5' : '3.5'}
-                                fill={isSelected ? '#ffffff' : '#34d399'}
-                                stroke={isSelected ? '#10b981' : '#ffffff'}
-                                strokeWidth="2"
-                              />
-                            </g>
-                          );
-                        })}
-                      </svg>
-                    </div>
-
-                    {/* 월별 라벨 (독립된 그리드 영역으로 글자 포개짐/겹침 원천 차단!) */}
-                    <div className="grid grid-cols-6 text-center pt-1 pb-1">
-                      {pts.map((p) => (
-                        <button
-                          key={p.idx}
-                          type="button"
-                          onClick={() => setSelectedTrendIndex(p.idx)}
-                          className={`text-[11px] font-black transition-all ${
-                            selectedTrendIndex === p.idx
-                              ? 'text-emerald-300 scale-110 font-black'
-                              : 'text-white/60 hover:text-white'
-                          }`}
-                        >
-                          {p.label}
-                        </button>
                       ))}
                     </div>
+                  )}
 
-                    {/* 하단 안내 설명문 (충분한 상단 여백 및 구분선으로 분리 배치) */}
-                    <div className="flex justify-between items-center text-[10px] text-emerald-200/80 pt-2 mt-1 border-t border-white/10 font-medium">
-                      <span>* 터치 시 해당 월 세부 지표 확인</span>
-                      <span>순잉여금 + 금융평가액 - 대출 반영</span>
+                  {fixedExpenses.length > 0 && (
+                    <div className="pt-3 border-t border-slate-100 flex flex-col gap-2">
+                      <span className="text-[11px] font-extrabold text-slate-400">
+                        저장된 매월 고정비 템플릿 ({fixedExpenses.length}건 ·{' '}
+                        {fixedExpenses
+                          .reduce((a, b) => a + b.amount, 0)
+                          .toLocaleString()}
+                        원)
+                      </span>
+                      {fixedExpenses.map((fx) => (
+                        <div
+                          key={fx.id}
+                          className="flex justify-between items-center text-xs px-3 py-2 bg-emerald-50/50 rounded-2xl"
+                        >
+                          <span className="font-bold text-slate-700">
+                            매월 {fx.day}일 · {fx.name} ({fx.owner})
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-black text-[#191F28]">
+                              {fx.amount.toLocaleString()}원
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => deleteFixedExpense(fx.id)}
+                              className="text-slate-400 hover:text-rose-500"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* 올해 비정기 지출 모아보기 */}
+                <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
+                  <div className="flex justify-between items-start">
+                    <div>
+                      <span className="text-sm font-black text-[#191F28]">
+                        {currentYear}년 비정기·특별 지출
+                      </span>
+                      <span className="text-[11px] text-slate-400 font-medium block mt-0.5">
+                        경조사·명절·가전 등 가끔 나가는 큰돈 누적
+                      </span>
+                    </div>
+                    <span className="text-base font-black text-amber-600">
+                      {yearlyIrregular.total.toLocaleString()}원
+                    </span>
+                  </div>
+                  {yearlyIrregular.list.length === 0 ? (
+                    <div className="text-xs text-slate-400 font-medium bg-[#F8FAFC] rounded-2xl p-4 text-center">
+                      올해 비정기·특별 지출로 표시된 내역이 없습니다.
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-2 max-h-60 overflow-y-auto">
+                      {yearlyIrregular.list.map((t) => (
+                        <div
+                          key={t.id}
+                          className="flex justify-between items-center text-xs px-3.5 py-2.5 bg-[#F8FAFC] rounded-2xl"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="text-[11px] font-bold text-slate-400 shrink-0">
+                              {t.date.slice(5)}
+                            </span>
+                            <span className="font-bold text-slate-800 truncate">
+                              {t.memo || t.category}
+                            </span>
+                          </div>
+                          <span className="font-black text-[#191F28] shrink-0">
+                            {t.amount.toLocaleString()}원
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* ==================== [서브탭 3] 연말정산 · 자산 ==================== */}
+            {reportSubTab === 'tax' && (
+              <div className="flex flex-col gap-4">
+                {/* 맞벌이 부부 연말정산 카드 공제 미리보기 */}
+                <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-4">
+                  <div>
+                    <span className="text-sm font-black text-[#191F28]">
+                      {currentYear}년 연말정산 카드 공제 미리보기
+                    </span>
+                    <span className="text-[11px] text-slate-400 font-medium block mt-0.5">
+                      총급여 25% 초과분 공제 · 결제수단별 실제 누적액 기준
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 text-xs">
+                    <div className="bg-[#F8FAFC] rounded-2xl p-3">
+                      <label className="text-[10px] font-extrabold text-blue-600 block mb-1.5">
+                        남편 세전 연봉 (만원)
+                      </label>
+                      <input
+                        type="number"
+                        placeholder="미입력"
+                        value={taxProfile.husbandSalary}
+                        onChange={(e) => {
+                          const next = { ...taxProfile, husbandSalary: e.target.value };
+                          setTaxProfile(next);
+                          syncToCloud({ taxProfile: next });
+                        }}
+                        className="w-full bg-white border border-slate-200/80 rounded-xl px-2.5 py-1.5 font-extrabold text-right text-[#191F28] outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <div className="bg-[#F8FAFC] rounded-2xl p-3">
+                      <label className="text-[10px] font-extrabold text-pink-600 block mb-1.5">
+                        아내 세전 연봉 (만원)
+                      </label>
+                      <input
+                        type="number"
+                        placeholder="미입력"
+                        value={taxProfile.wifeSalary}
+                        onChange={(e) => {
+                          const next = { ...taxProfile, wifeSalary: e.target.value };
+                          setTaxProfile(next);
+                          syncToCloud({ taxProfile: next });
+                        }}
+                        className="w-full bg-white border border-slate-200/80 rounded-xl px-2.5 py-1.5 font-extrabold text-right text-[#191F28] outline-none focus:border-pink-500"
+                      />
                     </div>
                   </div>
-                );
-              })()}
-            </div>
 
-            {/* AI 소비 분석 코멘트 (Gemini 실시간 연동) */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex flex-col gap-3">
-              <div className="bg-slate-100 p-3.5 rounded-xl border border-emerald-600/20 flex flex-col gap-2">
-                <div className="flex justify-between items-center">
-                  <span className="text-xs font-black text-emerald-700 flex items-center gap-1">
-                    <Sparkles size={14} /> AI 부부 소비 심층 분석 코멘트
-                  </span>
-                  <button
-                    onClick={fetchAiReport}
-                    disabled={isAiLoading}
-                    className="px-2.5 py-1 bg-slate-900 text-white hover:bg-slate-800 transition rounded-lg text-[11px] font-bold hover:bg-[#124d3f] transition disabled:opacity-50"
-                  >
-                    {isAiLoading ? '분석 중...' : '실시간 AI 분석'}
-                  </button>
-                </div>
-                {aiReport ? (
-                  <div className="text-xs text-gray-800 leading-relaxed font-medium whitespace-pre-line bg-white/80 p-3 rounded-lg border border-emerald-600/10">
-                    {aiReport}
+                  <div className="flex flex-col gap-3 text-xs">
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex justify-between font-bold">
+                        <span className="text-slate-600">남편 카드 누적</span>
+                        <span className="text-[#191F28]">
+                          {taxSimInfo.husbandCard.toLocaleString()}원
+                          {taxSimInfo.hThreshold > 0 && (
+                            <span className="text-slate-400 font-semibold">
+                              {' '}
+                              / {taxSimInfo.hThreshold.toLocaleString()}원 ({taxSimInfo.hPct}%)
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                      <div className="w-full h-2 bg-[#F2F4F6] rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-blue-500 rounded-full transition-all"
+                          style={{ width: `${taxSimInfo.hPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex justify-between font-bold">
+                        <span className="text-slate-600">아내 카드 누적</span>
+                        <span className="text-[#191F28]">
+                          {taxSimInfo.wifeCard.toLocaleString()}원
+                          {taxSimInfo.wThreshold > 0 && (
+                            <span className="text-slate-400 font-semibold">
+                              {' '}
+                              / {taxSimInfo.wThreshold.toLocaleString()}원 ({taxSimInfo.wPct}%)
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                      <div className="w-full h-2 bg-[#F2F4F6] rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-pink-500 rounded-full transition-all"
+                          style={{ width: `${taxSimInfo.wPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex justify-between text-[11px] text-slate-400 font-semibold">
+                      <span>체크카드·현금: {taxSimInfo.checkCash.toLocaleString()}원</span>
+                      {taxSimInfo.unassigned > 0 && (
+                        <span>수단 미지정: {taxSimInfo.unassigned.toLocaleString()}원</span>
+                      )}
+                    </div>
                   </div>
-                ) : (
-                  <p className="text-xs text-gray-700 leading-relaxed font-medium">
-                    현재 <b>{categoryBreakdown[0]?.cat || '식비'}</b> 비중이 전체
-                    지출의 <b>{categoryBreakdown[0]?.pct || 0}%</b>로 가장
-                    높습니다. 위 <b>[실시간 AI 분석]</b> 버튼을 누르면 Gemini가
-                    가계부 데이터를 바탕으로 맞춤 분석 리포트를 작성합니다.
-                  </p>
-                )}
+
+                  {taxSimInfo.recommendation ? (
+                    <div className="bg-emerald-50 rounded-2xl p-3.5 text-xs font-bold text-emerald-900 leading-relaxed">
+                      {taxSimInfo.recommendation}
+                    </div>
+                  ) : (
+                    <div className="bg-[#F8FAFC] rounded-2xl p-3.5 text-[11px] font-semibold text-slate-500 text-center">
+                      두 분의 세전 연봉을 입력하면 25% 공제 기준과 유리한 카드를 바로 계산해 드립니다.
+                    </div>
+                  )}
+                </div>
+
+                {/* 금융자산(주식·ETF) 전월 대비 손익 카드 */}
+                <div className="bg-[#191F28] text-white rounded-[26px] p-5 shadow-[0_8px_24px_rgba(25,31,40,0.12)] flex flex-col gap-3.5">
+                  <div className="flex justify-between items-center">
+                    <div className="flex items-center gap-2">
+                      <TrendingUp size={15} className="text-emerald-400" />
+                      <span className="text-xs font-extrabold text-white">
+                        금융자산(주식·ETF) 전월 대비 변동
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => syncRealTimeStockPrices(false)}
+                        disabled={isStockSyncing}
+                        className="text-[11px] bg-white/10 hover:bg-white/20 text-emerald-300 font-bold px-2.5 py-1 rounded-full transition flex items-center gap-1 disabled:opacity-40"
+                      >
+                        <RefreshCw size={11} className={isStockSyncing ? 'animate-spin' : ''} />
+                        {isStockSyncing ? '조회중' : '시세 갱신'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsStockDetailOpen(!isStockDetailOpen)}
+                        className="text-[11px] bg-white/10 hover:bg-white/20 text-white/80 font-bold px-2.5 py-1 rounded-full transition"
+                      >
+                        {isStockDetailOpen ? '접기' : '종목별'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex justify-between items-end">
+                    <div>
+                      <span className="text-[11px] text-slate-400 block font-medium">
+                        지난달 대비 평가손익
+                      </span>
+                      <span
+                        className={`text-xl font-black tracking-tight ${
+                          stockMonthDiff >= 0 ? 'text-emerald-400' : 'text-blue-400'
+                        }`}
+                      >
+                        {stockMonthDiff >= 0 ? '+' : ''}
+                        {(stockMonthDiff / 10000).toFixed(1)}만원 (
+                        {stockMonthDiffRate >= 0 ? '+' : ''}
+                        {stockMonthDiffRate.toFixed(1)}%)
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-[11px] text-slate-400 block font-medium">
+                        총 평가금액
+                      </span>
+                      <span className="text-sm font-extrabold text-white">
+                        {Math.round(
+                          stocks.reduce(
+                            (acc, s) =>
+                              acc + (s.shares || 0) * (s.currentPrice || s.avgPrice || 0),
+                            0
+                          ) / 10000
+                        ).toLocaleString()}
+                        만원
+                      </span>
+                    </div>
+                  </div>
+
+                  {isStockDetailOpen && (
+                    <div className="mt-1 pt-3 border-t border-white/10 flex flex-col gap-2">
+                      {stocks.map((st) => {
+                        const prevPrice = getStockPrevPrice(st);
+                        const hasPrev = typeof prevPrice === 'number' && prevPrice > 0;
+                        const diff =
+                          hasPrev && st.currentPrice
+                            ? (st.currentPrice - prevPrice) * (st.shares || 0)
+                            : null;
+                        const rate =
+                          hasPrev && st.currentPrice
+                            ? ((st.currentPrice - prevPrice) / prevPrice) * 100
+                            : null;
+                        return (
+                          <div
+                            key={st.id}
+                            className="flex justify-between items-center text-xs bg-white/5 px-3 py-2.5 rounded-2xl"
+                          >
+                            <div>
+                              <span className="font-bold text-white block">{st.name}</span>
+                              <span className="text-[10px] text-slate-400 font-medium">
+                                {st.shares}주 {hasPrev ? `· 전월 ${prevPrice.toLocaleString()}원` : ''}
+                              </span>
+                            </div>
+                            <div className="text-right">
+                              {hasPrev && diff !== null ? (
+                                <>
+                                  <span
+                                    className={`font-black text-xs block ${
+                                      diff >= 0 ? 'text-emerald-400' : 'text-blue-400'
+                                    }`}
+                                  >
+                                    {diff >= 0 ? '+' : ''}
+                                    {(diff / 10000).toFixed(1)}만원 ({rate >= 0 ? '+' : ''}
+                                    {rate.toFixed(1)}%)
+                                  </span>
+                                  <span className="text-[10px] text-slate-400">
+                                    현재 {st.currentPrice?.toLocaleString()}원
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="text-[11px] text-slate-300 font-medium">
+                                  현재 {st.currentPrice ? `${st.currentPrice.toLocaleString()}원` : '-'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* 순자산 성장 흐름 곡선 차트 */}
+                <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
+                  <div className="flex justify-between items-start">
+                    <div>
+                      <span className="text-xs font-bold text-slate-400 block">
+                        순자산 성장 흐름
+                      </span>
+                      <span className="text-xl font-black text-[#191F28] tracking-tight">
+                        {Math.round(netWorth / 10000).toLocaleString()}만원
+                      </span>
+                    </div>
+                    <span
+                      className={`text-[11px] font-extrabold px-2.5 py-1 rounded-full ${
+                        latestNetDiff >= 0
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-rose-50 text-rose-600'
+                      }`}
+                    >
+                      전월비 {latestNetDiff >= 0 ? '+' : '-'}
+                      {Math.abs(latestNetDiff / 10000).toFixed(0)}만원
+                    </span>
+                  </div>
+
+                  {(() => {
+                    const minNet = Math.min(...netWorthTrend.map((n) => n.netWorth));
+                    const maxNet = Math.max(...netWorthTrend.map((n) => n.netWorth));
+                    const range = Math.max(100000, maxNet - minNet);
+                    const pts = netWorthTrend.map((item, i) => {
+                      const x = 25 + i * 54;
+                      const ratio = range > 0 ? (item.netWorth - minNet) / range : 0.5;
+                      const y = 90 - ratio * 60;
+                      return { ...item, x, y, idx: i };
+                    });
+                    const pathD = pts.reduce((acc, p, i, a) => {
+                      if (i === 0) return `M ${p.x} ${p.y}`;
+                      const prev = a[i - 1];
+                      const cx1 = prev.x + (p.x - prev.x) / 2;
+                      const cx2 = prev.x + (p.x - prev.x) / 2;
+                      return `${acc} C ${cx1} ${prev.y}, ${cx2} ${p.y}, ${p.x} ${p.y}`;
+                    }, '');
+                    const areaD = `${pathD} L ${pts[pts.length - 1].x} 110 L ${pts[0].x} 110 Z`;
+                    const curSel = pts[selectedTrendIndex] || pts[pts.length - 1];
+
+                    return (
+                      <div className="bg-[#F8FAFC] rounded-2xl p-3.5 flex flex-col gap-1.5">
+                        <div className="flex justify-between items-center text-xs px-1">
+                          <span className="font-extrabold text-slate-500">
+                            {curSel.label} 순자산
+                          </span>
+                          <span className="font-black text-[#191F28]">
+                            {curSel.netWorth.toLocaleString()}원
+                          </span>
+                        </div>
+                        <div className="relative w-full h-28 pt-1">
+                          <svg viewBox="0 0 320 120" className="w-full h-full overflow-visible">
+                            <defs>
+                              <linearGradient id="cleanNetGrad" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="0%" stopColor="#10b981" stopOpacity="0.25" />
+                                <stop offset="100%" stopColor="#10b981" stopOpacity="0.0" />
+                              </linearGradient>
+                            </defs>
+                            <path d={areaD} fill="url(#cleanNetGrad)" />
+                            <path
+                              d={pathD}
+                              fill="none"
+                              stroke="#10b981"
+                              strokeWidth="3"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                            {pts.map((p) => {
+                              const isSelected = selectedTrendIndex === p.idx;
+                              return (
+                                <g
+                                  key={p.idx}
+                                  className="cursor-pointer"
+                                  onClick={() => setSelectedTrendIndex(p.idx)}
+                                >
+                                  <circle cx={p.x} cy={p.y} r="14" fill="transparent" />
+                                  <circle
+                                    cx={p.x}
+                                    cy={p.y}
+                                    r={isSelected ? '5.5' : '3.5'}
+                                    fill={isSelected ? '#191F28' : '#10b981'}
+                                    stroke="#ffffff"
+                                    strokeWidth="2"
+                                  />
+                                </g>
+                              );
+                            })}
+                          </svg>
+                        </div>
+                        <div className="grid grid-cols-6 text-center pt-1">
+                          {pts.map((p) => (
+                            <button
+                              key={p.idx}
+                              type="button"
+                              onClick={() => setSelectedTrendIndex(p.idx)}
+                              className={`text-[11px] font-bold transition-all ${
+                                selectedTrendIndex === p.idx
+                                  ? 'text-[#191F28] font-black'
+                                  : 'text-slate-400 hover:text-slate-700'
+                              }`}
+                            >
+                              {p.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
               </div>
-            </div>
+            )}
           </div>
         )}
 
@@ -3021,10 +3937,16 @@ ${bulkSmsText.trim()}
               </div>
               <div className="text-[11px] text-slate-300 font-medium flex justify-between">
                 <span>
-                  월 저축 {monthlySavingEst.toLocaleString()}원 유지 시
+                  {monthlySavingEst > 0
+                    ? `${savingEstLabel} ${monthlySavingEst.toLocaleString()}원 유지 시`
+                    : '수입 내역 등록 시 예상 도달 자동 계산'}
                 </span>
                 <span className="font-extrabold text-emerald-300">
-                  예상 도달: 약 {monthsToTarget}개월 후
+                  {monthsToTarget === 0
+                    ? '목표 달성 완료'
+                    : monthsToTarget !== null
+                    ? `예상 도달: 약 ${monthsToTarget}개월 후`
+                    : '-'}
                 </span>
               </div>
 
@@ -3056,15 +3978,126 @@ ${bulkSmsText.trim()}
               </div>
             </div>
 
+            {/* ★ [신규] 우리 집 자산 구성비 도넛 & 명의별 비중 바 */}
+            {assetPortfolioCharts.grossTotal > 0 && (
+              <div className="bg-white rounded-3xl p-5 shadow-[0_4px_20px_rgba(0,0,0,0.03)] border border-slate-100/80 flex flex-col gap-4">
+                <div className="flex justify-between items-center">
+                  <span className="text-sm font-black text-slate-900">
+                    자산 구성비 ({ownerFilter})
+                  </span>
+                  <span className="text-xs font-extrabold text-slate-500">
+                    총자산 {Math.round(assetPortfolioCharts.grossTotal / 10000).toLocaleString()}만원
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-5">
+                  <div className="relative w-28 h-28 flex items-center justify-center shrink-0">
+                    <svg viewBox="0 0 42 42" className="w-full h-full -rotate-90">
+                      <circle
+                        cx="21"
+                        cy="21"
+                        r="15.9155"
+                        fill="transparent"
+                        stroke="#f1f5f9"
+                        strokeWidth="6.5"
+                      />
+                      {assetPortfolioCharts.slices.map((sl) => (
+                        <circle
+                          key={sl.label}
+                          cx="21"
+                          cy="21"
+                          r="15.9155"
+                          fill="transparent"
+                          stroke={sl.color}
+                          strokeWidth="6.5"
+                          strokeDasharray={`${sl.exactPct} ${100 - sl.exactPct}`}
+                          strokeDashoffset={-sl.startPct}
+                        />
+                      ))}
+                    </svg>
+                    <div className="absolute inset-0 flex flex-col items-center justify-center">
+                      <span className="text-[9px] font-bold text-slate-400">총자산</span>
+                      <span className="text-xs font-black text-slate-900">
+                        {(assetPortfolioCharts.grossTotal / 100000000).toFixed(1)}억
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex-1 flex flex-col gap-2 text-xs">
+                    {assetPortfolioCharts.slices.map((sl) => (
+                      <div key={sl.label} className="flex justify-between items-center">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: sl.color }}
+                          />
+                          <span className="font-bold text-slate-700">{sl.label}</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-extrabold text-slate-900">
+                            {Math.round(sl.amt / 10000).toLocaleString()}만
+                          </span>
+                          <span className="text-[11px] font-bold text-slate-400 w-8 text-right">
+                            {sl.pct}%
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 부부 명의별 비중 가로 바 */}
+                {assetPortfolioCharts.allOwnerGross > 0 && (
+                  <div className="pt-3 border-t border-slate-100 flex flex-col gap-2">
+                    <span className="text-[11px] font-extrabold text-slate-500">
+                      명의별 총자산 비중
+                    </span>
+                    <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden flex">
+                      {assetPortfolioCharts.ownerShares.map(
+                        (os) =>
+                          os.pct > 0 && (
+                            <div
+                              key={os.owner}
+                              style={{
+                                width: `${os.pct}%`,
+                                backgroundColor: os.color,
+                              }}
+                              className="h-full transition-all"
+                            />
+                          )
+                      )}
+                    </div>
+                    <div className="flex justify-between text-[11px] font-bold text-slate-600 flex-wrap gap-1">
+                      {assetPortfolioCharts.ownerShares.map((os) => (
+                        <span key={os.owner} className="flex items-center gap-1">
+                          <span
+                            className="w-2 h-2 rounded-full inline-block"
+                            style={{ backgroundColor: os.color }}
+                          />
+                          {os.owner}{' '}
+                          <b className="text-slate-900">
+                            {Math.round(os.amt / 10000).toLocaleString()}만
+                          </b>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* 우리 부부 통장 */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex flex-col gap-3">
+            <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3">
               <div className="flex justify-between items-center">
-                <span className="text-sm font-black text-gray-900">
-                  💳 우리 부부 통장
+                <span className="text-sm font-black text-[#191F28] flex items-center gap-2">
+                  <span className="w-6 h-6 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                    <Landmark size={14} />
+                  </span>
+                  우리 부부 통장
                 </span>
                 <button
                   onClick={() => setAccountModal({ open: true, item: null })}
-                  className="text-xs bg-slate-100 text-emerald-700 px-2.5 py-1 rounded-lg font-bold"
+                  className="text-xs bg-[#F2F4F6] text-[#191F28] hover:bg-slate-200 px-3 py-1.5 rounded-xl font-bold transition"
                 >
                   + 통장 추가
                 </button>
@@ -3113,21 +4146,24 @@ ${bulkSmsText.trim()}
             </div>
 
             {/* 주거 자산 · 대출 */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex flex-col gap-3">
+            <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3">
               <div className="flex justify-between items-center">
-                <span className="text-sm font-black text-gray-900">
-                  🏠 주거 자산 · 대출
+                <span className="text-sm font-black text-[#191F28] flex items-center gap-2">
+                  <span className="w-6 h-6 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
+                    <Building size={14} />
+                  </span>
+                  주거 자산 · 대출
                 </span>
                 <div className="flex gap-1.5">
                   <button
                     onClick={() => setReModal({ open: true, item: null })}
-                    className="text-[11px] bg-gray-100 text-gray-700 px-2 py-1 rounded-lg font-bold"
+                    className="text-[11px] bg-[#F2F4F6] text-slate-700 hover:bg-slate-200 px-2.5 py-1.5 rounded-xl font-bold transition"
                   >
                     + 보증금
                   </button>
                   <button
                     onClick={() => setLoanModal({ open: true, item: null })}
-                    className="text-[11px] bg-red-50 text-red-600 px-2 py-1 rounded-lg font-bold"
+                    className="text-[11px] bg-rose-50 text-rose-600 hover:bg-rose-100 px-2.5 py-1.5 rounded-xl font-bold transition"
                   >
                     + 대출
                   </button>
@@ -3201,12 +4237,15 @@ ${bulkSmsText.trim()}
             </div>
 
             {/* 주식·ETF 포트폴리오 (실시간 시세 API 연동 버튼 포함) */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex flex-col gap-3">
+            <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
               <div className="flex justify-between items-start gap-2">
                 <div>
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-black text-gray-900">
-                      📈 주식·ETF 포트폴리오
+                    <span className="text-sm font-black text-[#191F28] flex items-center gap-2">
+                      <span className="w-6 h-6 rounded-lg bg-slate-900 text-emerald-400 flex items-center justify-center">
+                        <TrendingUp size={13} />
+                      </span>
+                      주식·ETF 포트폴리오
                     </span>
                     {lastStockSyncTime && (
                       <span className="text-[10px] bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded font-bold">
@@ -3452,15 +4491,56 @@ ${bulkSmsText.trim()}
               </div>
             </div>
 
-            {/* 설정 탭에서도 통장/대출/주식 한눈에 수정하기 */}
-            <div className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex flex-col gap-3">
+            {/* Gemini AI API 키 설정 (실시간 AI 소비 분석 & 캡처 사진 자동 인식용) */}
+            <div className="bg-white rounded-[24px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3">
               <div className="flex justify-between items-center">
-                <span className="text-sm font-black text-gray-900">
-                  🛠️ 등록된 통장·계좌 리스트 관리
+                <span className="text-sm font-black text-[#191F28] flex items-center gap-1.5">
+                  <Sparkles size={15} className="text-emerald-600" />
+                  Gemini AI API 키 설정
+                </span>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                    getGeminiApiKey()
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-slate-100 text-slate-500'
+                  }`}
+                >
+                  {getGeminiApiKey() ? '연결됨' : '미설정'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                실시간 AI 소비 분석과 영수증·결제 캡처 사진 자동 인식에 사용됩니다. 입력한 키는 현재 기기 브라우저에만 안전하게 저장됩니다.
+              </p>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={customApiKey}
+                  onChange={(e) => setCustomApiKey(e.target.value)}
+                  placeholder="AIza... 형식의 Gemini API 키 입력"
+                  className="flex-1 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 bg-[#F8FAFC] outline-none focus:border-emerald-500 focus:bg-white transition"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    localStorage.setItem('userGeminiApiKey', customApiKey.trim());
+                    alert('Gemini API 키가 저장되었습니다. 이제 실시간 AI 분석을 바로 사용하실 수 있습니다.');
+                  }}
+                  className="bg-[#191F28] text-white hover:bg-slate-800 transition px-4 py-2 rounded-xl text-xs font-bold shrink-0"
+                >
+                  저장
+                </button>
+              </div>
+            </div>
+
+            {/* 설정 탭에서도 통장/대출/주식 한눈에 수정하기 */}
+            <div className="bg-white rounded-[24px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3">
+              <div className="flex justify-between items-center">
+                <span className="text-sm font-black text-[#191F28]">
+                  등록된 통장·계좌 관리
                 </span>
                 <button
                   onClick={() => setAccountModal({ open: true, item: null })}
-                  className="text-xs bg-slate-900 text-white hover:bg-slate-800 transition px-2.5 py-1 rounded-lg font-bold"
+                  className="text-xs bg-[#191F28] text-white hover:bg-slate-800 transition px-3 py-1.5 rounded-xl font-bold"
                 >
                   + 추가
                 </button>
@@ -3468,24 +4548,24 @@ ${bulkSmsText.trim()}
               {accounts.map((acc) => (
                 <div
                   key={acc.id}
-                  className="flex justify-between items-center text-xs py-2 border-b last:border-b-0"
+                  className="flex justify-between items-center text-xs py-2.5 border-b border-slate-100 last:border-b-0"
                 >
-                  <span className="font-bold text-gray-800">
-                    [{acc.owner}] {acc.bank} - {acc.name}
+                  <span className="font-bold text-slate-800">
+                    [{acc.owner}] {acc.bank} · {acc.name}
                   </span>
-                  <div className="flex items-center gap-2">
-                    <span className="font-extrabold">
+                  <div className="flex items-center gap-2.5">
+                    <span className="font-extrabold text-[#191F28]">
                       {acc.balance.toLocaleString()}원
                     </span>
                     <button
                       onClick={() => setAccountModal({ open: true, item: acc })}
-                      className="text-emerald-700 font-bold"
+                      className="text-emerald-600 font-bold"
                     >
                       수정
                     </button>
                     <button
                       onClick={() => deleteAccount(acc.id)}
-                      className="text-red-500 font-bold"
+                      className="text-rose-500 font-bold"
                     >
                       삭제
                     </button>
@@ -3497,53 +4577,53 @@ ${bulkSmsText.trim()}
         )}
       </main>
 
-      {/* ==================== 하단 5개 탭 네비게이션 ==================== */}
-      <nav className="fixed bottom-0 left-0 right-0 bg-white/90 backdrop-blur-md border-t border-slate-100/90 z-40 shadow-[0_-4px_20px_rgba(0,0,0,0.02)]">
-        <div className="max-w-lg mx-auto h-16 grid grid-cols-5 items-center px-2">
+      {/* ==================== 하단 플로팅 유리 독 네비게이션 ==================== */}
+      <nav className="fixed bottom-3 left-0 right-0 z-40 px-4 pointer-events-none">
+        <div className="max-w-lg mx-auto h-16 bg-white/92 backdrop-blur-xl border border-slate-200/70 rounded-[28px] shadow-[0_8px_32px_rgba(15,23,42,0.10)] grid grid-cols-5 items-center px-2 pointer-events-auto">
           <button
             onClick={() => setActiveTab('home')}
-            className={`flex flex-col items-center gap-1 transition-colors ${
-              activeTab === 'home' ? 'text-emerald-600 font-black' : 'text-slate-400 hover:text-slate-600 font-bold'
+            className={`flex flex-col items-center gap-0.5 transition-all ${
+              activeTab === 'home' ? 'text-[#191F28] font-black scale-105' : 'text-slate-400 hover:text-slate-600 font-semibold'
             }`}
           >
-            <Home size={20} />
+            <Home size={20} strokeWidth={activeTab === 'home' ? 2.5 : 2} />
             <span className="text-[10px]">자산</span>
           </button>
           <button
             onClick={() => setActiveTab('calendar')}
-            className={`flex flex-col items-center gap-1 transition-colors ${
-              activeTab === 'calendar' ? 'text-emerald-600 font-black' : 'text-slate-400 hover:text-slate-600 font-bold'
+            className={`flex flex-col items-center gap-0.5 transition-all ${
+              activeTab === 'calendar' ? 'text-[#191F28] font-black scale-105' : 'text-slate-400 hover:text-slate-600 font-semibold'
             }`}
           >
-            <CalendarIcon size={20} />
+            <CalendarIcon size={20} strokeWidth={activeTab === 'calendar' ? 2.5 : 2} />
             <span className="text-[10px]">가계부</span>
           </button>
 
           <div className="flex justify-center">
             <button
               onClick={() => openAddTxModal(selectedDate)}
-              className="w-12 h-12 -mt-5 bg-gradient-to-tr from-emerald-600 to-teal-500 text-white rounded-full shadow-[0_8px_20px_rgba(16,185,129,0.35)] hover:scale-105 active:scale-95 transition-all flex items-center justify-center border-4 border-white"
+              className="w-12 h-12 bg-[#191F28] text-white rounded-2xl shadow-[0_6px_18px_rgba(25,31,40,0.28)] hover:bg-slate-800 active:scale-95 transition-all flex items-center justify-center"
             >
-              <Plus size={22} />
+              <Plus size={22} strokeWidth={2.5} className="text-emerald-400" />
             </button>
           </div>
 
           <button
             onClick={() => setActiveTab('report')}
-            className={`flex flex-col items-center gap-1 transition-colors ${
-              activeTab === 'report' ? 'text-emerald-600 font-black' : 'text-slate-400 hover:text-slate-600 font-bold'
+            className={`flex flex-col items-center gap-0.5 transition-all ${
+              activeTab === 'report' ? 'text-[#191F28] font-black scale-105' : 'text-slate-400 hover:text-slate-600 font-semibold'
             }`}
           >
-            <PieChart size={20} />
+            <PieChart size={20} strokeWidth={activeTab === 'report' ? 2.5 : 2} />
             <span className="text-[10px]">리포트</span>
           </button>
           <button
             onClick={() => setActiveTab('settings')}
-            className={`flex flex-col items-center gap-1 transition-colors ${
-              activeTab === 'settings' ? 'text-emerald-600 font-black' : 'text-slate-400 hover:text-slate-600 font-bold'
+            className={`flex flex-col items-center gap-0.5 transition-all ${
+              activeTab === 'settings' ? 'text-[#191F28] font-black scale-105' : 'text-slate-400 hover:text-slate-600 font-semibold'
             }`}
           >
-            <Settings size={20} />
+            <Settings size={20} strokeWidth={activeTab === 'settings' ? 2.5 : 2} />
             <span className="text-[10px]">설정</span>
           </button>
         </div>
@@ -3622,7 +4702,7 @@ ${bulkSmsText.trim()}
                 <textarea
                   value={smsText}
                   onChange={(e) => setSmsText(e.target.value)}
-                  placeholder="영수증·결제 캡처 사진을 올리거나 알림 문자를 붙여넣으세요."
+                  placeholder="예: 점심 9천원, 커피 5,500원 또는 결제 알림 문자·캡처 사진"
                   rows={2}
                   className="w-full bg-white border border-slate-200 rounded-xl p-2.5 text-xs font-medium resize-none focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition"
                 />
@@ -3729,17 +4809,63 @@ ${bulkSmsText.trim()}
               </select>
             </div>
 
-            <label className="flex items-center gap-2 text-xs font-bold text-gray-600">
-              <input
-                type="checkbox"
-                checked={txForm.isSpecial}
-                onChange={(e) =>
-                  setTxForm({ ...txForm, isSpecial: e.target.checked })
-                }
-                className="accent-emerald-600"
-              />
-              개인 용돈 또는 특별 지출로 분류
-            </label>
+            {/* 결제수단 원터치 선택 (연말정산 카드 공제 자동 집계 연동) */}
+            {txForm.type === '지출' && (
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[11px] font-extrabold text-slate-600">
+                  결제수단 (선택)
+                </label>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {['남편 카드', '아내 카드', '체크카드', '현금·이체'].map((pm) => {
+                    const active = txForm.paymentMethod === pm;
+                    return (
+                      <button
+                        type="button"
+                        key={pm}
+                        onClick={() =>
+                          setTxForm({
+                            ...txForm,
+                            paymentMethod: active ? '' : pm,
+                          })
+                        }
+                        className={`py-2 rounded-xl text-[11px] font-extrabold transition border ${
+                          active
+                            ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {pm}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <label className="flex items-center gap-2 text-xs font-bold text-gray-600">
+                <input
+                  type="checkbox"
+                  checked={txForm.isFixed || false}
+                  onChange={(e) =>
+                    setTxForm({ ...txForm, isFixed: e.target.checked })
+                  }
+                  className="accent-emerald-600"
+                />
+                매달 나가는 고정비
+              </label>
+              <label className="flex items-center gap-2 text-xs font-bold text-gray-600">
+                <input
+                  type="checkbox"
+                  checked={txForm.isSpecial}
+                  onChange={(e) =>
+                    setTxForm({ ...txForm, isSpecial: e.target.checked })
+                  }
+                  className="accent-emerald-600"
+                />
+                비정기 · 특별 지출
+              </label>
+            </div>
             <button
               type="submit"
               className="bg-slate-900 text-white hover:bg-slate-800 active:scale-[0.98] transition py-3 rounded-2xl text-xs font-extrabold shadow-md mt-1"
@@ -4268,6 +5394,95 @@ ${bulkSmsText.trim()}
               완료
             </button>
           </div>
+        </div>
+      )}
+
+      {/* 6) 매월 고정비 템플릿 등록 모달 */}
+      {fixedModal.open && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <form
+            onSubmit={saveFixedExpense}
+            className="bg-white rounded-3xl p-5 w-full max-w-sm flex flex-col gap-3 shadow-xl text-xs"
+          >
+            <div className="flex justify-between items-center">
+              <span className="font-black text-sm text-slate-900">
+                매월 고정비 등록
+              </span>
+              <button
+                type="button"
+                onClick={() => setFixedModal({ open: false, item: null })}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <input
+              name="name"
+              defaultValue={fixedModal.item?.name || ''}
+              placeholder="항목명 (예: 월세, 관리비, 통신비, 보험료)"
+              className="border border-slate-200 rounded-xl px-3 py-2 font-bold outline-none focus:border-emerald-500"
+              required
+            />
+            <input
+              name="amount"
+              type="number"
+              defaultValue={fixedModal.item?.amount || ''}
+              placeholder="매월 금액 (원)"
+              className="border border-slate-200 rounded-xl px-3 py-2 font-bold outline-none focus:border-emerald-500"
+              required
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                name="category"
+                defaultValue={fixedModal.item?.category || '주거/통신'}
+                className="border border-slate-200 rounded-xl px-3 py-2 font-bold bg-white"
+              >
+                {EXPENSE_CATEGORIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+              <input
+                name="day"
+                type="number"
+                min="1"
+                max="31"
+                defaultValue={fixedModal.item?.day || 25}
+                placeholder="매월 결제일 (1~31)"
+                className="border border-slate-200 rounded-xl px-3 py-2 font-bold"
+                required
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                name="owner"
+                defaultValue={fixedModal.item?.owner || '공동'}
+                className="border border-slate-200 rounded-xl px-3 py-2 font-bold bg-white"
+              >
+                <option value="공동">공동</option>
+                <option value="남편">남편</option>
+                <option value="아내">아내</option>
+              </select>
+              <select
+                name="paymentMethod"
+                defaultValue={fixedModal.item?.paymentMethod || ''}
+                className="border border-slate-200 rounded-xl px-3 py-2 font-bold bg-white"
+              >
+                <option value="">결제수단 미지정</option>
+                <option value="남편 카드">남편 카드</option>
+                <option value="아내 카드">아내 카드</option>
+                <option value="체크카드">체크카드</option>
+                <option value="현금·이체">현금·이체</option>
+              </select>
+            </div>
+            <button
+              type="submit"
+              className="bg-slate-900 text-white hover:bg-slate-800 transition py-2.5 rounded-xl font-extrabold mt-1"
+            >
+              고정비 저장
+            </button>
+          </form>
         </div>
       )}
     </div>
