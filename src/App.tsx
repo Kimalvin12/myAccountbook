@@ -504,6 +504,7 @@ export default function App() {
     fixedAccount: '', // '토스(남편고정)' | '우리(아내고정)' | '모임통장'
     linkedLoanId: '',
     linkedReId: '',
+    linkedAccountId: '',
     useLivingBudget: false, // 남은 생활비 예산에서 빼서 투자/대출상환 시 true (중복 이월 방지)
     memo: '',
     note: '',
@@ -535,6 +536,7 @@ export default function App() {
       { id: 1019, name: 'S&P500 (SPY) 적립매수', amount: 1000000, category: '저축/투자', day: 21, owner: '아내', kind: '저축투자', payType: '통장이체', accountTag: '적금/투자', paymentMethod: '현금·이체' },
     ]);
   const [fixedModal, setFixedModal] = useState({ open: false, item: null });
+  const [reapplyConfirmOpen, setReapplyConfirmOpen] = useState(false);
   const [paycheckPlan, setPaycheckPlan] = useState(() => ({
       payday: 21,
       wifeIncome: '300',
@@ -958,7 +960,7 @@ export default function App() {
 1. 목표 및 순자산 요약
   - 목표 자산: ${targetAsset.toLocaleString()}원 / 현재 순자산: ${netWorth.toLocaleString()}원 (달성률 ${achievedPct}%, 남은 금액 ${remainingToTarget.toLocaleString()}원)
   - 자산 구성: 현금·예적금 ${totalCash.toLocaleString()}원 + 부동산·보증금 ${totalRealEstate.toLocaleString()}원 + 주식·ETF ${totalStockEval.toLocaleString()}원 - 대출 ${totalLoanAmt.toLocaleString()}원
-  - 현재 현금흐름 페이스 기준 목표 도달 예상: ${etaText} (월 증식력 약 ${goalProjection.totalMonthlyGrowth.toLocaleString()}원 = 기본저축·투자 ${goalProjection.baseMonthlySave.toLocaleString()}원 + 대출상환 월평균 ${goalProjection.monthlyLoanRepayAvg.toLocaleString()}원 + 성과급/추가수입 월평균 ${goalProjection.monthlyExtraAvg.toLocaleString()}원)
+  - 현재 현금흐름 페이스 기준 목표 도달 예상: ${etaText} (${goalProjection.baseSourceLabel} 월 순수익 약 ${goalProjection.totalMonthlyGrowth.toLocaleString()}원 = 월평균 수입 ${goalProjection.avgMonthlyIncome.toLocaleString()}원 - 월평균 소비 ${goalProjection.avgMonthlyExpense.toLocaleString()}원)
 
 2. 부부 월급 루틴 및 고정 현금흐름 (매월 ${paycheckPlan.payday || 21}일 기준)
   - 고정 월급: 아내 ${paycheckSummary.wifeWon.toLocaleString()}원 / 남편 ${paycheckSummary.husbandWon.toLocaleString()}원 (합계 ${paycheckSummary.totalIncome.toLocaleString()}원)
@@ -1932,6 +1934,22 @@ ${bulkSmsText.trim()}
     };
   }, [filteredSearchTxs]);
 
+  // --- 순수 소비 지출 공통 기준 (대출상환 · 저축/투자 · 이체/카드대금 · 루틴 목적적립 제외) ---
+  const isRealExpenseTx = (t) => {
+    if (!t || t.type !== '지출') return false;
+    if (
+      t.category === '이체/카드대금' ||
+      t.category === '저축/투자' ||
+      t.category === '대출상환'
+    ) {
+      return false;
+    }
+    if (t.fundingSource === '목적통장' && Boolean(t.isRoutineEntry)) {
+      return false;
+    }
+    return true;
+  };
+
   // --- 캘린더 계산 ---
   const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
   const firstDayOfWeek =
@@ -1941,14 +1959,14 @@ ${bulkSmsText.trim()}
     .filter((t) => t.type === '수입')
     .reduce((a, b) => a + b.amount, 0);
   const totalMonthExpense = monthlyTxs
-    .filter((t) => t.type === '지출' || t.type === '대출상환')
+    .filter(isRealExpenseTx)
     .reduce((a, b) => a + b.amount, 0);
   const avgDailyExpense = Math.round(totalMonthExpense / daysInMonth);
 
   const maxExpenseDayInfo = useMemo(() => {
     const map = {};
     monthlyTxs
-      .filter((t) => t.type === '지출' || t.type === '대출상환')
+      .filter(isRealExpenseTx)
       .forEach((t) => {
         map[t.date] = (map[t.date] || 0) + t.amount;
       });
@@ -1971,13 +1989,9 @@ ${bulkSmsText.trim()}
   const reportIncome = reportTxs
     .filter((t) => t.type === '수입')
     .reduce((a, b) => a + b.amount, 0);
-  // 카드대금 납부 건 제외, 대출상환은 매달 소비에 포함
+  // 카드대금·대출상환·저축투자·루틴 목적적립 제외 (순수 소비 지출만 집계)
   const reportExpense = reportTxs
-    .filter(
-      (t) =>
-        (t.type === '지출' || t.type === '대출상환') &&
-        t.category !== '이체/카드대금'
-    )
+    .filter(isRealExpenseTx)
     .reduce((a, b) => a + b.amount, 0);
   const totalTransfer = reportTxs
     .filter((t) => t.type === '이체/카드대금' || t.category === '이체/카드대금')
@@ -2010,7 +2024,7 @@ ${bulkSmsText.trim()}
         .filter((t) => t.type === '수입')
         .reduce((a, b) => a + b.amount, 0);
       const exp = txs
-        .filter((t) => t.type === '지출' && t.category !== '이체/카드대금')
+        .filter(isRealExpenseTx)
         .reduce((a, b) => a + b.amount, 0);
       result.push({
         year: y,
@@ -2037,8 +2051,7 @@ ${bulkSmsText.trim()}
           t.date.startsWith(prevPrefix) &&
           matchOwner(t.owner) &&
           (includeSpecial ? true : !t.isSpecial) &&
-          t.type === '지출' &&
-          t.category !== '이체/카드대금'
+          isRealExpenseTx(t)
       )
       .reduce((a, b) => a + b.amount, 0);
   }, [transactions, currentYear, currentMonth, ownerFilter, includeSpecial]);
@@ -2090,7 +2103,7 @@ ${bulkSmsText.trim()}
         const ym = t.date.slice(0, 7);
         if (!byMonth[ym]) byMonth[ym] = { inc: 0, exp: 0 };
         if (t.type === '수입') byMonth[ym].inc += t.amount;
-        else if (t.type === '지출' && t.category !== '이체/카드대금') {
+        else if (isRealExpenseTx(t)) {
           byMonth[ym].exp += t.amount;
         }
       });
@@ -2161,7 +2174,7 @@ ${bulkSmsText.trim()}
   const categoryBreakdown = useMemo(() => {
     const map = {};
     reportTxs
-      .filter((t) => t.type === '지출' && t.category !== '이체/카드대금')
+      .filter(isRealExpenseTx)
       .forEach((t) => {
         map[t.category] = (map[t.category] || 0) + t.amount;
       });
@@ -2183,7 +2196,7 @@ ${bulkSmsText.trim()}
     });
   }, [reportTxs, reportExpense]);
 
-  // --- [신규 1] 순수 변동 생활비 일일 권장 예산 + 전월 잔액 이월(Rollover) + 남은 돈 투자/상환 전환 ---
+  // --- [신규 1] 순수 변동 생활비 일일 권장 예산 (매월 급여일 기준 리셋) + 전월 잔액 이월(Rollover) + 남은 돈 투자/상환 전환 ---
   const dailyBudgetInfo = useMemo(() => {
     const isLivingTx = (t) =>
       t.type === '지출' &&
@@ -2197,18 +2210,51 @@ ${bulkSmsText.trim()}
       (t.type === '저축/투자' || t.type === '대출상환') &&
       Boolean(t.useLivingBudget);
 
-    // 1) 전월(currentMonth - 1) 순수 생활비 잔액 이월 계산 (전월 기록이 1건 이상 있을 때만 이월)
+    const fmtDate = (d) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate()
+      ).padStart(2, '0')}`;
+
+    const getCycleRange = (year, month, resetDay) => {
+      const safeDay = Math.min(28, Math.max(1, Number(resetDay) || 21));
+      if (safeDay <= 1) {
+        const startDt = new Date(year, month - 1, 1);
+        const endDt = new Date(year, month, 0);
+        return {
+          startDt,
+          endDt,
+          startStr: fmtDate(startDt),
+          endStr: fmtDate(endDt),
+          label: `${startDt.getMonth() + 1}/1 ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
+          totalDays: endDt.getDate(),
+        };
+      }
+      const startDt = new Date(year, month - 1, safeDay);
+      const endDt = new Date(year, month, safeDay - 1);
+      const totalDays = Math.round((endDt.getTime() - startDt.getTime()) / 86400000) + 1;
+      return {
+        startDt,
+        endDt,
+        startStr: fmtDate(startDt),
+        endStr: fmtDate(endDt),
+        label: `${startDt.getMonth() + 1}/${startDt.getDate()} ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
+        totalDays,
+      };
+    };
+
+    const resetDay = Number(paycheckPlan.payday) || 21;
+    const curRange = getCycleRange(currentYear, currentMonth, resetDay);
+    const prevBase = new Date(currentYear, currentMonth - 2, 1);
+    const prevRange = getCycleRange(prevBase.getFullYear(), prevBase.getMonth() + 1, resetDay);
+
+    // 1) 직전 주기 순수 생활비 잔액 이월 계산 (직전 주기 기록이 1건 이상 있을 때만 이월)
     let prevMonthRollover = 0;
     const rolloverEnabled = paycheckPlan.enableRollover !== false;
     if (rolloverEnabled) {
-      const prevDt = new Date(currentYear, currentMonth - 2, 1);
-      const prevPrefix = `${prevDt.getFullYear()}-${String(
-        prevDt.getMonth() + 1
-      ).padStart(2, '0')}`;
-      const prevTxs = transactions.filter(
-        (t) =>
-          String(t.date || '').startsWith(prevPrefix) && matchOwner(t.owner)
-      );
+      const prevTxs = transactions.filter((t) => {
+        const d = String(t.date || '');
+        return d >= prevRange.startStr && d <= prevRange.endStr && matchOwner(t.owner);
+      });
       const prevLivingList = prevTxs.filter(
         (t) => isLivingTx(t) || isBudgetTransferTx(t)
       );
@@ -2218,11 +2264,15 @@ ${bulkSmsText.trim()}
       }
     }
 
-    // 2) 이번 달 가용 생활비 예산 = 기본 예산 + 전월 이월액
+    // 2) 이번 주기 가용 생활비 예산 = 기본 예산 + 전월 이월액
     const effectiveBudget = Math.max(0, monthlyBudget + prevMonthRollover);
 
-    const pureLivingList = monthlyTxs.filter(isLivingTx);
-    const budgetTransferList = monthlyTxs.filter(isBudgetTransferTx);
+    const cycleTxs = transactions.filter((t) => {
+      const d = String(t.date || '');
+      return d >= curRange.startStr && d <= curRange.endStr && matchOwner(t.owner);
+    });
+    const pureLivingList = cycleTxs.filter(isLivingTx);
+    const budgetTransferList = cycleTxs.filter(isBudgetTransferTx);
 
     const pureMonthlyExpense = pureLivingList.reduce(
       (acc, t) => acc + t.amount,
@@ -2235,16 +2285,17 @@ ${bulkSmsText.trim()}
     const totalUsedFromBudget = pureMonthlyExpense + transferredToInvest;
 
     const remain = effectiveBudget - totalUsedFromBudget;
-    const isCurrentRealMonth =
-      currentYear === todayInfo.year && currentMonth === todayInfo.month;
-    const isPastMonth =
-      currentYear < todayInfo.year ||
-      (currentYear === todayInfo.year && currentMonth < todayInfo.month);
-    const remainDays = isCurrentRealMonth
-      ? Math.max(1, daysInMonth - Number(todayInfo.dateStr.split('-')[2]) + 1)
+    const todayStr = todayInfo.dateStr;
+    const isCurrentPeriod =
+      todayStr >= curRange.startStr && todayStr <= curRange.endStr;
+    const isPastMonth = todayStr > curRange.endStr;
+    const [ty, tm, td] = todayStr.split('-').map(Number);
+    const todayDt = new Date(ty, tm - 1, td);
+    const remainDays = isCurrentPeriod
+      ? Math.max(1, Math.round((curRange.endDt.getTime() - todayDt.getTime()) / 86400000) + 1)
       : isPastMonth
       ? 0
-      : daysInMonth;
+      : curRange.totalDays;
     const dailyAllowance =
       remainDays > 0 && remain > 0 ? Math.floor(remain / remainDays) : 0;
     const usedPct =
@@ -2265,24 +2316,22 @@ ${bulkSmsText.trim()}
       dailyAllowance,
       usedPct,
       isPastMonth,
+      periodLabel: curRange.label,
     };
   }, [
     transactions,
-    monthlyTxs,
     monthlyBudget,
+    paycheckPlan.payday,
     paycheckPlan.enableRollover,
     currentYear,
     currentMonth,
-    daysInMonth,
     todayInfo,
     ownerFilter,
   ]);
 
   // --- [신규 2] 고정비 · 변동비 · 목적통장 · 비정기 · 저축투자 분리 집계 ---
   const expenseStructure = useMemo(() => {
-    const validExpenses = monthlyTxs.filter(
-      (t) => t.type === '지출' && t.category !== '이체/카드대금'
-    );
+    const validExpenses = monthlyTxs.filter(isRealExpenseTx);
     const savingsList = monthlyTxs.filter((t) => t.type === '저축/투자');
     const purposeList = validExpenses.filter(
       (t) => t.fundingSource === '목적통장'
@@ -2611,44 +2660,44 @@ ${bulkSmsText.trim()}
     };
   }, [paycheckPlan, fixedExpenses, monthlyBudget, loans, monthlyTxs]);
 
-  // --- [신규 6] 정직한 동적 목표 도달 계산기 (억지 추정치 ZERO: 실제 저축력 + 대출상환 + 실제 추가수입만 반영) ---
+  // --- [신규 6] 최근 3개월 실제 순수익(수입 - 순수소비) 평균 기반 목표 도달 계산기 ---
   const goalProjection = useMemo(() => {
-    const yearPrefix = `${currentYear}-`;
-    const yearTxs = transactions.filter((t) =>
-      String(t.date || '').startsWith(yearPrefix)
-    );
+    const byMonth = {};
+    transactions
+      .filter((t) => matchOwner(t.owner) && t.date)
+      .forEach((t) => {
+        const ym = String(t.date).slice(0, 7);
+        if (!/^\d{4}-\d{2}$/.test(ym)) return;
+        if (!byMonth[ym]) byMonth[ym] = { ym, inc: 0, exp: 0 };
+        if (t.type === '수입') byMonth[ym].inc += t.amount;
+        else if (isRealExpenseTx(t)) byMonth[ym].exp += t.amount;
+      });
 
-    // 1) 월 기본 저축·투자력 (월급루틴 설정 시 루틴 저축+여유금, 없으면 실제 기록 월 평균 순저축)
-    const routineMonthlySave =
-      paycheckSummary.totalIncome > 0
-        ? paycheckSummary.savingsInvest + Math.max(0, paycheckSummary.leftover)
+    // 실제 수입 기록이 존재하는 최신 최대 3개월 추출
+    const recentMonths = Object.values(byMonth)
+      .filter((m) => m.inc > 0)
+      .sort((a, b) => b.ym.localeCompare(a.ym))
+      .slice(0, 3);
+
+    const usedMonthsCount = recentMonths.length;
+    const avgMonthlyIncome =
+      usedMonthsCount > 0
+        ? Math.round(
+            recentMonths.reduce((acc, m) => acc + m.inc, 0) / usedMonthsCount
+          )
         : 0;
-    const baseMonthlySave =
-      routineMonthlySave > 0 ? routineMonthlySave : monthlySavingEst;
+    const avgMonthlyExpense =
+      usedMonthsCount > 0
+        ? Math.round(
+            recentMonths.reduce((acc, m) => acc + m.exp, 0) / usedMonthsCount
+          )
+        : 0;
+    const avgMonthlyNet = avgMonthlyIncome - avgMonthlyExpense;
+    const totalMonthlyGrowth = Math.max(0, avgMonthlyNet);
     const baseSourceLabel =
-      routineMonthlySave > 0 ? '월급루틴 기준' : '최근 월 순저축 기준';
-
-    // 2) 올해 대출 원금 상환 누적 및 월 평균
-    const yearLoanRepayTotal = yearTxs
-      .filter((t) => t.type === '대출상환')
-      .reduce((a, b) => a + b.amount, 0);
-    const monthsElapsed = Math.max(1, currentMonth);
-    const monthlyLoanRepayAvg = Math.round(yearLoanRepayTotal / monthsElapsed);
-
-    // 3) 올해 Extra(성과급) + 고정 기준 초과 수당 월 평균
-    const yearExtraOnly = yearTxs
-      .filter(
-        (t) =>
-          t.type === '수입' &&
-          (Boolean(t.isExtra) || /성과급|보너스|인센티브|extra|ps|pi/i.test(t.memo || ''))
-      )
-      .reduce((a, b) => a + b.amount, 0);
-    const totalExtraBoost = yearExtraOnly + paycheckSummary.extraIncomeOverPlan;
-    const monthlyExtraAvg = Math.round(totalExtraBoost / monthsElapsed);
-
-    // 실제 현금 기반 월 자산 성장 속도 (부풀린 투자수익 예측치 제거!)
-    const totalMonthlyGrowth =
-      baseMonthlySave + monthlyLoanRepayAvg + monthlyExtraAvg;
+      usedMonthsCount > 0
+        ? `최근 ${usedMonthsCount}개월 실제 평균`
+        : '실제 기록 없음';
 
     const remainingTarget = Math.max(0, targetAsset - netWorth);
     const estimatedMonths =
@@ -2659,23 +2708,18 @@ ${bulkSmsText.trim()}
         : null;
 
     return {
-      baseMonthlySave,
+      usedMonthsCount,
+      avgMonthlyIncome,
+      avgMonthlyExpense,
+      avgMonthlyNet,
+      baseMonthlySave: totalMonthlyGrowth,
       baseSourceLabel,
-      yearLoanRepayTotal,
-      monthlyLoanRepayAvg,
-      monthlyExtraAvg,
+      monthlyLoanRepayAvg: 0,
+      monthlyExtraAvg: 0,
       totalMonthlyGrowth,
       estimatedMonths,
     };
-  }, [
-    transactions,
-    currentYear,
-    currentMonth,
-    paycheckSummary,
-    monthlySavingEst,
-    targetAsset,
-    netWorth,
-  ]);
+  }, [transactions, ownerFilter, targetAsset, netWorth]);
 
   // 카드값 통장별 정산 도우미 (실제 이번 달 카드 결제 내역 + 고정비 카드 결제 예정액 자동 분리)
   const cardSettlementInfo = useMemo(() => {
@@ -2760,6 +2804,13 @@ ${bulkSmsText.trim()}
     const payType = form.get('payType') || '통장이체';
     const owner = form.get('owner') || '공동';
     const linkedLoanId = String(form.get('linkedLoanId') || '').trim();
+    const targetAccountId = String(form.get('targetAccountId') || '').trim();
+    const matchedTargetAcc = targetAccountId
+      ? accounts.find((a) => String(a.id) === targetAccountId)
+      : null;
+    const targetAccountName = matchedTargetAcc
+      ? `${matchedTargetAcc.bank ? matchedTargetAcc.bank + ' ' : ''}${matchedTargetAcc.name}`.trim()
+      : '';
     const rawAccountTag = String(form.get('accountTag') || '');
     const kindChanged = Boolean(fixedModal.item && fixedModal.item.kind !== kind);
     const accountTagUnchanged = Boolean(
@@ -2791,6 +2842,8 @@ ${bulkSmsText.trim()}
           : form.get('category') || '주거/통신',
       amount: rawAmount,
       linkedLoanId,
+      targetAccountId,
+      targetAccountName,
       day: Math.min(31, Math.max(1, Number(form.get('day') || paycheckPlan.payday || 21))),
       owner,
       kind,
@@ -2897,6 +2950,15 @@ ${bulkSmsText.trim()}
         2,
         '0'
       )}-${String(safeDay).padStart(2, '0')}`;
+      const targetAcc = fx.targetAccountId
+        ? accounts.find((a) => String(a.id) === String(fx.targetAccountId))
+        : null;
+      const targetAccLabel = targetAcc
+        ? `${targetAcc.bank ? targetAcc.bank + ' ' : ''}${targetAcc.name}`.trim()
+        : fx.targetAccountName || '';
+      const baseNote = fx.linkedLoanId
+        ? `대출 금리 자동연동 · ${fx.accountTag || '고정'}`
+        : `${fx.accountTag || '고정'} · ${fx.payType || '통장이체'}`;
       toAdd.push({
         id: now + 10 + idx,
         date: dateStr,
@@ -2908,10 +2970,11 @@ ${bulkSmsText.trim()}
         paymentMethod: fx.paymentMethod || '',
         fundingSource: kind === '목적적립' ? '목적통장' : '고정지출',
         fixedAccount: fx.accountTag || '',
+        targetAccountId: targetAcc ? String(targetAcc.id) : '',
+        targetAccountName: targetAccLabel,
+        accountBalanceApplied: Boolean(targetAcc && effAmount > 0),
         memo: fx.name,
-        note: fx.linkedLoanId
-          ? `대출 금리 자동연동 · ${fx.accountTag || '고정'}`
-          : `${fx.accountTag || '고정'} · ${fx.payType || '통장이체'}`,
+        note: targetAccLabel ? `${baseNote} · → ${targetAccLabel}` : baseNote,
         isSpecial: false,
         isFixed: kind === '고정지출',
         isRoutineEntry: true,
@@ -2924,12 +2987,36 @@ ${bulkSmsText.trim()}
       );
       return;
     }
+
+    // 입금 통장이 지정된 적립금·저축 항목은 해당 통장 잔액에 자동 합산
+    const accDeltaMap = {};
+    toAdd.forEach((t) => {
+      if (t.accountBalanceApplied && t.targetAccountId && t.amount > 0) {
+        accDeltaMap[t.targetAccountId] = (accDeltaMap[t.targetAccountId] || 0) + t.amount;
+      }
+    });
+    const hasAccDelta = Object.keys(accDeltaMap).length > 0;
+    const nextAccounts = hasAccDelta
+      ? accounts.map((a) => {
+          const delta = accDeltaMap[String(a.id)] || 0;
+          return delta !== 0 ? { ...a, balance: Math.max(0, (a.balance || 0) + delta) } : a;
+        })
+      : accounts;
+
     const updated = [...toAdd, ...transactions];
     setTransactions(updated);
-    syncToCloud({ transactions: updated });
+    if (hasAccDelta) {
+      setAccounts(nextAccounts);
+      syncToCloud({ transactions: updated, accounts: nextAccounts });
+    } else {
+      syncToCloud({ transactions: updated });
+    }
     setSelectedDate(paydayObj.dateStr);
+    const totalAccAdded = Object.values(accDeltaMap).reduce((a, b) => a + b, 0);
     setApplyBannerMsg(
-      `${currentMonth}월 달력(${paydayObj.label} 급여일)에 총 ${toAdd.length}건이 반영되었습니다!`
+      totalAccAdded > 0
+        ? `${currentMonth}월 달력(${paydayObj.label} 급여일)에 총 ${toAdd.length}건 반영 및 연결 통장 +${totalAccAdded.toLocaleString()}원 합산 완료!`
+        : `${currentMonth}월 달력(${paydayObj.label} 급여일)에 총 ${toAdd.length}건이 반영되었습니다!`
     );
   };
 
@@ -2965,14 +3052,47 @@ ${bulkSmsText.trim()}
     ) {
       return;
     }
+    const removedTxs = transactions.filter((t) => targetIds.has(t.id));
+    const accDeltaMap = {};
+    removedTxs.forEach((t) => {
+      if (t.accountBalanceApplied && t.targetAccountId && t.amount > 0) {
+        accDeltaMap[t.targetAccountId] = (accDeltaMap[t.targetAccountId] || 0) - t.amount;
+      }
+    });
+    const hasAccDelta = Object.keys(accDeltaMap).length > 0;
+    const nextAccounts = hasAccDelta
+      ? accounts.map((a) => {
+          const delta = accDeltaMap[String(a.id)] || 0;
+          return delta !== 0 ? { ...a, balance: Math.max(0, (a.balance || 0) + delta) } : a;
+        })
+      : accounts;
+
     const updated = transactions.filter((t) => !targetIds.has(t.id));
     setTransactions(updated);
-    syncToCloud({ transactions: updated });
-    setApplyBannerMsg(`${currentMonth}월 고정 수입·지출 ${targetIds.size}건이 일괄 삭제되었습니다.`);
+    if (hasAccDelta) {
+      setAccounts(nextAccounts);
+      syncToCloud({ transactions: updated, accounts: nextAccounts });
+    } else {
+      syncToCloud({ transactions: updated });
+    }
+    setApplyBannerMsg(
+      hasAccDelta
+        ? `${currentMonth}월 고정 수입·지출 ${targetIds.size}건 삭제 및 연결 통장 반영분 원복 완료.`
+        : `${currentMonth}월 고정 수입·지출 ${targetIds.size}건이 일괄 삭제되었습니다.`
+    );
   };
 
-  // 해당 월 고정 수입·지출 최신 설정으로 1초 갈아끼우기 (삭제 + 재반영)
+  // 해당 월 고정 수입·지출 최신 설정으로 1초 갈아끼우기 (O/X 확인창 우선 표시)
   const handleReapplyMonthRoutine = () => {
+    if (fixedExpenses.length === 0 && paycheckSummary.totalIncome === 0) {
+      alert('먼저 [설정] 또는 [월급루틴]에서 고정 수입·지출을 설정해 주세요.');
+      return;
+    }
+    setReapplyConfirmOpen(true);
+  };
+
+  const executeReapplyMonthRoutine = () => {
+    setReapplyConfirmOpen(false);
     if (fixedExpenses.length === 0 && paycheckSummary.totalIncome === 0) {
       alert('먼저 [설정] 또는 [월급루틴]에서 고정 수입·지출을 설정해 주세요.');
       return;
@@ -2986,6 +3106,7 @@ ${bulkSmsText.trim()}
         )
         .map((t) => t.id)
     );
+    const removedTxs = transactions.filter((t) => targetIds.has(t.id));
     const cleaned = transactions.filter((t) => !targetIds.has(t.id));
     const now = Date.now();
     const toAdd = [];
@@ -3039,6 +3160,15 @@ ${bulkSmsText.trim()}
         2,
         '0'
       )}-${String(safeDay).padStart(2, '0')}`;
+      const targetAcc = fx.targetAccountId
+        ? accounts.find((a) => String(a.id) === String(fx.targetAccountId))
+        : null;
+      const targetAccLabel = targetAcc
+        ? `${targetAcc.bank ? targetAcc.bank + ' ' : ''}${targetAcc.name}`.trim()
+        : fx.targetAccountName || '';
+      const baseNote = fx.linkedLoanId
+        ? `대출 금리 자동연동 · ${fx.accountTag || '고정'}`
+        : `${fx.accountTag || '고정'} · ${fx.payType || '통장이체'}`;
       toAdd.push({
         id: now + 10 + idx,
         date: dateStr,
@@ -3050,21 +3180,50 @@ ${bulkSmsText.trim()}
         paymentMethod: fx.paymentMethod || '',
         fundingSource: kind === '목적적립' ? '목적통장' : '고정지출',
         fixedAccount: fx.accountTag || '',
+        targetAccountId: targetAcc ? String(targetAcc.id) : '',
+        targetAccountName: targetAccLabel,
+        accountBalanceApplied: Boolean(targetAcc && effAmount > 0),
         memo: fx.name,
-        note: fx.linkedLoanId
-          ? `대출 금리 자동연동 · ${fx.accountTag || '고정'}`
-          : `${fx.accountTag || '고정'} · ${fx.payType || '통장이체'}`,
+        note: targetAccLabel ? `${baseNote} · → ${targetAccLabel}` : baseNote,
         isSpecial: false,
         isFixed: kind === '고정지출',
         isRoutineEntry: true,
       });
     });
 
+    // 기존 반영분 차감 후 새 반영분 합산 (중복 합산 원천 방지)
+    const accDeltaMap = {};
+    removedTxs.forEach((t) => {
+      if (t.accountBalanceApplied && t.targetAccountId && t.amount > 0) {
+        accDeltaMap[t.targetAccountId] = (accDeltaMap[t.targetAccountId] || 0) - t.amount;
+      }
+    });
+    toAdd.forEach((t) => {
+      if (t.accountBalanceApplied && t.targetAccountId && t.amount > 0) {
+        accDeltaMap[t.targetAccountId] = (accDeltaMap[t.targetAccountId] || 0) + t.amount;
+      }
+    });
+    const hasAccDelta = Object.values(accDeltaMap).some((v) => v !== 0);
+    const nextAccounts = hasAccDelta
+      ? accounts.map((a) => {
+          const delta = accDeltaMap[String(a.id)] || 0;
+          return delta !== 0 ? { ...a, balance: Math.max(0, (a.balance || 0) + delta) } : a;
+        })
+      : accounts;
+
     const updated = [...toAdd, ...cleaned];
     setTransactions(updated);
-    syncToCloud({ transactions: updated });
+    if (hasAccDelta) {
+      setAccounts(nextAccounts);
+      syncToCloud({ transactions: updated, accounts: nextAccounts });
+    } else {
+      syncToCloud({ transactions: updated });
+    }
+    const netAccDelta = Object.values(accDeltaMap).reduce((a, b) => a + b, 0);
     setApplyBannerMsg(
-      `${currentMonth}월 고정 수입·지출이 최신 설정(${toAdd.length}건)으로 업데이트되었습니다!`
+      hasAccDelta
+        ? `${currentMonth}월 고정 내역 최신 설정(${toAdd.length}건) 반영 및 연결 통장 잔액(${netAccDelta >= 0 ? '+' : ''}${netAccDelta.toLocaleString()}원) 업데이트 완료!`
+        : `${currentMonth}월 고정 수입·지출이 최신 설정(${toAdd.length}건)으로 업데이트되었습니다!`
     );
   };
 
@@ -3083,6 +3242,7 @@ ${bulkSmsText.trim()}
       fixedAccount: '',
       linkedLoanId: loans[0] ? String(loans[0].id) : '',
       linkedReId: realEstates[0] ? String(realEstates[0].id) : '',
+      linkedAccountId: '',
       useLivingBudget: false,
       memo: '',
       note: '',
@@ -3109,6 +3269,7 @@ ${bulkSmsText.trim()}
       fixedAccount: '',
       linkedLoanId: loans[0] ? String(loans[0].id) : '',
       linkedReId: realEstates[0] ? String(realEstates[0].id) : '',
+      linkedAccountId: '',
       useLivingBudget: true,
       memo: '남은 생활비 → SPY 추가매수',
       note: '생활비 잔액 투자 전환',
@@ -3129,6 +3290,7 @@ ${bulkSmsText.trim()}
       fixedAccount: tx.fixedAccount || '',
       linkedLoanId: tx.linkedLoanId || (loans[0] ? String(loans[0].id) : ''),
       linkedReId: tx.linkedReId || (realEstates[0] ? String(realEstates[0].id) : ''),
+      linkedAccountId: tx.linkedAccountId || '',
       useLivingBudget: Boolean(tx.useLivingBudget),
       isFixed: Boolean(tx.isFixed),
       isExtra: Boolean(tx.isExtra),
@@ -3146,11 +3308,47 @@ ${bulkSmsText.trim()}
       return;
     }
 
-    // 대출 원금 상환 자동 연동: [자산] 탭의 대출 잔액 차감 + 연동된 보증금 자동 증가 + 월 이자 자동 감소!
+    // 대출 원금 상환 및 목적통장 출금 자동 연동
     let nextLoans = loans;
     let nextRealEstates = realEstates;
+    let nextAccounts = accounts;
     let loanDeltaNotice = '';
+    let accDeductNotice = '';
     const syncPayload = {};
+
+    // 목적통장 출금 연동 (지출 입력/수정 시 선택 통장 잔액 자동 차감 · 수정 시 기존 차감분 원복 후 재계산)
+    const accDeltaMap = {};
+    if (
+      editingTx?.type === '지출' &&
+      editingTx.linkedAccountId &&
+      editingTx.accountDeductApplied
+    ) {
+      const prevAccId = String(editingTx.linkedAccountId);
+      accDeltaMap[prevAccId] = (accDeltaMap[prevAccId] || 0) + Number(editingTx.amount || 0);
+    }
+    const activeLinkedAccount =
+      txForm.type === '지출' && txForm.linkedAccountId
+        ? accounts.find((a) => String(a.id) === String(txForm.linkedAccountId))
+        : null;
+    if (activeLinkedAccount) {
+      const curAccId = String(activeLinkedAccount.id);
+      accDeltaMap[curAccId] = (accDeltaMap[curAccId] || 0) - rawNum;
+    }
+    if (Object.values(accDeltaMap).some((v) => v !== 0)) {
+      nextAccounts = accounts.map((a) => {
+        const delta = accDeltaMap[String(a.id)] || 0;
+        return delta !== 0 ? { ...a, balance: Math.max(0, (a.balance || 0) + delta) } : a;
+      });
+      setAccounts(nextAccounts);
+      syncPayload.accounts = nextAccounts;
+      if (activeLinkedAccount) {
+        const updatedAcc = nextAccounts.find(
+          (a) => String(a.id) === String(activeLinkedAccount.id)
+        );
+        const accLabel = `${activeLinkedAccount.bank ? activeLinkedAccount.bank + ' ' : ''}${activeLinkedAccount.name}`.trim();
+        accDeductNotice = `[${accLabel}] ${rawNum.toLocaleString()}원 출금 반영 완료!\n• 남은 통장 잔액: ${(updatedAcc?.balance ?? 0).toLocaleString()}원`;
+      }
+    }
 
     if (txForm.type === '대출상환' && txForm.linkedLoanId) {
       const targetLoan = loans.find(
@@ -3205,6 +3403,9 @@ ${bulkSmsText.trim()}
 
     const allowLivingTransfer =
       txForm.type === '저축/투자' || txForm.type === '대출상환';
+    const linkedAccLabel = activeLinkedAccount
+      ? `${activeLinkedAccount.bank ? activeLinkedAccount.bank + ' ' : ''}${activeLinkedAccount.name}`.trim()
+      : '';
     const finalTxData =
       txForm.type === '대출상환'
         ? {
@@ -3212,6 +3413,9 @@ ${bulkSmsText.trim()}
             owner: '공동',
             category: '대출상환',
             paymentMethod: '',
+            linkedAccountId: '',
+            linkedAccountName: '',
+            accountDeductApplied: false,
             isFixed: false,
             isSpecial: false,
             useLivingBudget: Boolean(txForm.useLivingBudget),
@@ -3223,6 +3427,12 @@ ${bulkSmsText.trim()}
           }
         : {
             ...txForm,
+            fundingSource: activeLinkedAccount
+              ? '목적통장'
+              : txForm.fundingSource || (txForm.isFixed ? '고정지출' : '생활비'),
+            linkedAccountId: activeLinkedAccount ? String(activeLinkedAccount.id) : '',
+            linkedAccountName: linkedAccLabel,
+            accountDeductApplied: Boolean(activeLinkedAccount),
             useLivingBudget: allowLivingTransfer
               ? Boolean(txForm.useLivingBudget)
               : false,
@@ -3245,6 +3455,7 @@ ${bulkSmsText.trim()}
     syncToCloud({ ...syncPayload, transactions: updated });
     setIsTxModalOpen(false);
     if (loanDeltaNotice) alert(loanDeltaNotice);
+    else if (accDeductNotice) alert(accDeductNotice);
   };
 
   const handleDeleteTx = (id) => {
@@ -3281,6 +3492,31 @@ ${bulkSmsText.trim()}
           setRealEstates(restoredRe);
           syncPayload.realEstates = restoredRe;
         }
+      }
+    }
+
+    // 목적통장 출금 내역 삭제 시 해당 통장 잔액 원복 여부 확인
+    if (
+      target?.type === '지출' &&
+      target.linkedAccountId &&
+      target.accountDeductApplied
+    ) {
+      const targetAcc = accounts.find(
+        (a) => String(a.id) === String(target.linkedAccountId)
+      );
+      if (
+        targetAcc &&
+        window.confirm(
+          `[${targetAcc.bank ? targetAcc.bank + ' ' : ''}${targetAcc.name}] 잔액도 ${Number(target.amount).toLocaleString()}원 원상복구할까요?`
+        )
+      ) {
+        const restoredAccounts = accounts.map((a) =>
+          String(a.id) === String(targetAcc.id)
+            ? { ...a, balance: (a.balance || 0) + Number(target.amount) }
+            : a
+        );
+        setAccounts(restoredAccounts);
+        syncPayload.accounts = restoredAccounts;
       }
     }
 
@@ -3659,7 +3895,7 @@ ${bulkSmsText.trim()}
               <div className="flex justify-between items-start gap-2">
                 <div>
                   <span className="text-[11px] font-bold text-slate-400 block">
-                    {currentMonth}월 순수 생활비
+                    {currentMonth}월 순수 생활비 ({dailyBudgetInfo.periodLabel})
                     {dailyBudgetInfo.prevMonthRollover !== 0
                       ? ` · 전월 이월 ${dailyBudgetInfo.prevMonthRollover >= 0 ? '+' : ''}${Math.round(dailyBudgetInfo.prevMonthRollover / 10000).toLocaleString()}만 반영`
                       : ' · 고정비 제외'}
@@ -4044,7 +4280,7 @@ ${bulkSmsText.trim()}
                     .filter((t) => t.type === '수입')
                     .reduce((a, b) => a + b.amount, 0);
                   const dayExp = dayTxs
-                    .filter((t) => t.type === '지출')
+                    .filter(isRealExpenseTx)
                     .reduce((a, b) => a + b.amount, 0);
                   const hasRecord = dayInc > 0 || dayExp > 0;
 
@@ -4375,7 +4611,11 @@ ${bulkSmsText.trim()}
                             )}
                             {t.fundingSource === '목적통장' && (
                               <span className="text-[9px] bg-amber-50 text-amber-700 font-bold px-1.5 py-0.5 rounded">
-                                목적통장
+                                {t.linkedAccountName
+                                  ? `목적통장 · ${t.linkedAccountName}`
+                                  : t.isRoutineEntry
+                                  ? '목적적립'
+                                  : '목적통장'}
                               </span>
                             )}
                             {t.isFixed && (
@@ -5621,9 +5861,11 @@ ${bulkSmsText.trim()}
               </div>
               <div className="text-[11px] text-slate-300 font-medium flex justify-between items-center gap-2">
                 <span>
-                  {goalProjection.totalMonthlyGrowth > 0
-                    ? `${goalProjection.baseSourceLabel} 월 ${(goalProjection.totalMonthlyGrowth / 10000).toFixed(0)}만원 저축 시`
-                    : '월급·저축 입력 시 목표 도달 자동 계산'}
+                  {goalProjection.usedMonthsCount > 0 && goalProjection.totalMonthlyGrowth > 0
+                    ? `최근 ${goalProjection.usedMonthsCount}개월 평균 월 ${Math.round(goalProjection.totalMonthlyGrowth / 10000).toLocaleString()}만원 순수익 시`
+                    : goalProjection.usedMonthsCount > 0
+                    ? `최근 ${goalProjection.usedMonthsCount}개월 평균 순수익 ${Math.round(goalProjection.avgMonthlyNet / 10000).toLocaleString()}만원`
+                    : '수입·지출 기록 시 최근 3개월 평균으로 자동 계산'}
                 </span>
                 <span className="font-extrabold text-emerald-300 shrink-0">
                   {goalProjection.estimatedMonths === 0
@@ -5633,18 +5875,18 @@ ${bulkSmsText.trim()}
                     : '-'}
                 </span>
               </div>
-              {/* 정직한 실제 구성 내역 (억지 추정치 없음 · 실제 저축/대출상환/추가수입/전월비 주식변동 사실만 표시) */}
-              {goalProjection.totalMonthlyGrowth > 0 && (
+              {/* 최근 3개월 실제 수입 · 소비 · 순수익 평균 요약 + 주식 전월비 */}
+              {(goalProjection.usedMonthsCount > 0 || stockMonthDiff !== 0) && (
                 <div className="bg-white/5 border border-white/10 rounded-2xl px-3 py-2 text-[10px] text-slate-300 flex justify-between items-center flex-wrap gap-1.5">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span>저축 {Math.round(goalProjection.baseMonthlySave / 10000)}만</span>
-                    {goalProjection.monthlyLoanRepayAvg > 0 && (
-                      <span className="text-purple-300">· 대출상환 월평균 {Math.round(goalProjection.monthlyLoanRepayAvg / 10000)}만</span>
-                    )}
-                    {goalProjection.monthlyExtraAvg > 0 && (
-                      <span className="text-amber-300">· 추가수입 월평균 {Math.round(goalProjection.monthlyExtraAvg / 10000)}만</span>
-                    )}
-                  </div>
+                  {goalProjection.usedMonthsCount > 0 && (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span>월평균 수입 {Math.round(goalProjection.avgMonthlyIncome / 10000).toLocaleString()}만</span>
+                      <span>· 소비 {Math.round(goalProjection.avgMonthlyExpense / 10000).toLocaleString()}만</span>
+                      <span className={goalProjection.avgMonthlyNet >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                        · 순수익 {goalProjection.avgMonthlyNet >= 0 ? '+' : ''}{Math.round(goalProjection.avgMonthlyNet / 10000).toLocaleString()}만
+                      </span>
+                    </div>
+                  )}
                   {stockMonthDiff !== 0 && (
                     <span className={stockMonthDiff >= 0 ? 'text-emerald-300 font-bold' : 'text-blue-300 font-bold'}>
                       주식 전월비 {stockMonthDiff >= 0 ? '+' : ''}{(stockMonthDiff / 10000).toFixed(1)}만
@@ -6322,6 +6564,16 @@ ${bulkSmsText.trim()}
                           <span className="text-[10px] text-slate-400">
                             {fx.kind || '고정지출'} · {fx.accountTag || '-'} · {fx.payType || '통장이체'}
                           </span>
+                          {fx.targetAccountId && (
+                            <span className="text-[10px] font-bold text-emerald-600 block">
+                              → {(() => {
+                                const acc = accounts.find((a) => String(a.id) === String(fx.targetAccountId));
+                                return acc
+                                  ? `${acc.bank ? acc.bank + ' ' : ''}${acc.name}`
+                                  : fx.targetAccountName || '연결 통장';
+                              })()} 자동 합산
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="font-black text-[#191F28]">
@@ -6836,6 +7088,39 @@ ${bulkSmsText.trim()}
                     );
                   })}
                 </div>
+              </div>
+            )}
+
+            {/* 목적통장(출금 통장) 연동: 부모님 용돈 · 경조사비 등 적립 통장에서 출금 시 잔액 자동 차감 */}
+            {txForm.type === '지출' && accounts.length > 0 && (
+              <div className="flex flex-col gap-1 bg-amber-50/70 border border-amber-200/70 rounded-2xl p-3">
+                <label className="text-[11px] font-extrabold text-amber-800">
+                  목적통장에서 출금 (선택 · 통장 잔액 자동 차감)
+                </label>
+                <select
+                  value={txForm.linkedAccountId || ''}
+                  onChange={(e) => {
+                    const nextAccId = e.target.value;
+                    setTxForm({
+                      ...txForm,
+                      linkedAccountId: nextAccId,
+                      fundingSource: nextAccId
+                        ? '목적통장'
+                        : txForm.isFixed
+                        ? '고정지출'
+                        : '생활비',
+                      isFixed: nextAccId ? false : txForm.isFixed,
+                    });
+                  }}
+                  className="bg-white border border-amber-200 rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#191F28] outline-none"
+                >
+                  <option value="">선택 안 함 (일반 지출 · 잔액 연동 없음)</option>
+                  {accounts.map((acc) => (
+                    <option key={acc.id} value={String(acc.id)}>
+                      {acc.bank ? `${acc.bank} · ` : ''}{acc.name} (잔액 {acc.balance.toLocaleString()}원)
+                    </option>
+                  ))}
+                </select>
               </div>
             )}
 
@@ -7704,6 +7989,25 @@ ${bulkSmsText.trim()}
                 </select>
               </div>
             )}
+            {accounts.length > 0 && (
+              <div className="flex flex-col gap-1 bg-emerald-50/70 rounded-xl p-2.5">
+                <label className="text-[10px] font-extrabold text-emerald-700">
+                  입금 통장 연동 (선택 · 루틴 반영 시 해당 통장 잔액에 자동 합산)
+                </label>
+                <select
+                  name="targetAccountId"
+                  defaultValue={fixedModal.item?.targetAccountId || ''}
+                  className="border border-emerald-200 rounded-lg px-2.5 py-1.5 font-bold bg-white text-xs"
+                >
+                  <option value="">연동 안 함 (잔액 자동 합산 없음)</option>
+                  {accounts.map((acc) => (
+                    <option key={acc.id} value={String(acc.id)}>
+                      {acc.bank ? `${acc.bank} · ` : ''}{acc.name} ({acc.owner})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-2">
               <select
                 name="accountTag"
@@ -7755,6 +8059,58 @@ ${bulkSmsText.trim()}
               저장하기
             </button>
           </form>
+        </div>
+      )}
+
+      {/* 7) 최신 설정 일괄 재반영 O/X 확인 모달 */}
+      {reapplyConfirmOpen && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[28px] p-5 w-full max-w-sm flex flex-col gap-3.5 shadow-xl text-xs">
+            <div className="flex justify-between items-center">
+              <span className="font-black text-sm text-[#191F28]">
+                {monthRoutineTxs.length > 0
+                  ? `${currentMonth}월 최신 설정으로 재반영할까요?`
+                  : `${currentMonth}월 월급·고정을 반영할까요?`}
+              </span>
+              <button
+                type="button"
+                onClick={() => setReapplyConfirmOpen(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="bg-[#F8FAFC] rounded-2xl p-3.5 text-slate-600 leading-relaxed font-medium">
+              {monthRoutineTxs.length > 0 ? (
+                <>
+                  현재 {currentMonth}월에 반영된 고정 수입·지출{' '}
+                  <b className="text-[#191F28]">{monthRoutineTxs.length}건</b>이 최신 설정으로 덮어씌워집니다.
+                  <br />
+                  직접 수정해 둔 금액이 있다면 초기화되니 확인 후 선택해 주세요.
+                </>
+              ) : (
+                <>
+                  {currentMonth}월 달력({currentPaydayInfo.label} 급여일 기준)에 최신 월급과 고정 루틴 항목을 일괄 반영합니다.
+                </>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setReapplyConfirmOpen(false)}
+                className="py-2.5 rounded-xl font-extrabold bg-[#F2F4F6] text-slate-700 hover:bg-slate-200 transition"
+              >
+                X 취소
+              </button>
+              <button
+                type="button"
+                onClick={executeReapplyMonthRoutine}
+                className="py-2.5 rounded-xl font-extrabold bg-[#191F28] text-white hover:bg-slate-800 transition"
+              >
+                O 반영하기
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
