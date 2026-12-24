@@ -538,6 +538,11 @@ export default function App() {
   const [fixedModal, setFixedModal] = useState({ open: false, item: null });
   const [reapplyConfirmOpen, setReapplyConfirmOpen] = useState(''); // '' | 'apply' | 'reapply'
   const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [cycleListModal, setCycleListModal] = useState({
+    open: false,
+    kind: 'expense', // 'income' | 'expense'
+    sort: 'latest', // 'latest' | 'amount'
+  });
   const [paycheckPlan, setPaycheckPlan] = useState(() => ({
       payday: 21,
       wifeIncome: '300',
@@ -4462,24 +4467,42 @@ ${bulkSmsText.trim()}
               </div>
             </div>
 
-            {/* 달력 바로 아래 2x2 요약 카드 (21일 ~ 다음 달 20일 주기 통일) */}
+            {/* 달력 바로 아래 2x2 요약 카드 (21일 ~ 다음 달 20일 주기 통일 · 수입/소비 클릭 시 전체 리스트) */}
             <div className="grid grid-cols-2 gap-2.5">
-              <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
-                <span className="text-[11px] text-gray-400 font-bold block">
-                  수입 ({paydayCycleInfo.label})
-                </span>
-                <span className="text-base font-black text-emerald-600">
+              <button
+                type="button"
+                onClick={() =>
+                  setCycleListModal({ open: true, kind: 'income', sort: 'latest' })
+                }
+                className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100 hover:border-emerald-200 hover:bg-emerald-50/30 active:scale-[0.99] transition text-left"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] text-gray-400 font-bold truncate">
+                    수입 ({paydayCycleInfo.label})
+                  </span>
+                  <ChevronRight size={13} className="text-slate-300 shrink-0" />
+                </div>
+                <span className="text-base font-black text-emerald-600 block mt-0.5">
                   +{totalMonthIncome.toLocaleString()}원
                 </span>
-              </div>
-              <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
-                <span className="text-[11px] text-gray-400 font-bold block">
-                  소비 지출 ({paydayCycleInfo.label})
-                </span>
-                <span className="text-base font-black text-red-500">
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setCycleListModal({ open: true, kind: 'expense', sort: 'latest' })
+                }
+                className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100 hover:border-rose-200 hover:bg-rose-50/30 active:scale-[0.99] transition text-left"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] text-gray-400 font-bold truncate">
+                    소비 지출 ({paydayCycleInfo.label})
+                  </span>
+                  <ChevronRight size={13} className="text-slate-300 shrink-0" />
+                </div>
+                <span className="text-base font-black text-red-500 block mt-0.5">
                   -{totalMonthExpense.toLocaleString()}원
                 </span>
-              </div>
+              </button>
               <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
                 <span className="text-[11px] text-gray-400 font-bold block">
                   하루 평균 소비
@@ -8241,6 +8264,193 @@ ${bulkSmsText.trim()}
           </div>
         </div>
       )}
+
+      {/* 8) 주기별 수입 / 소비 지출 전체 내역 모달 */}
+      {cycleListModal.open && (() => {
+        const isInc = cycleListModal.kind === 'income';
+        const filtered = cyclePeriodTxs
+          .filter((t) => (isInc ? t.type === '수입' : isRealExpenseTx(t)))
+          .sort((a, b) =>
+            cycleListModal.sort === 'amount'
+              ? b.amount - a.amount || String(b.date).localeCompare(String(a.date))
+              : String(b.date).localeCompare(String(a.date)) || b.id - a.id
+          );
+        const totalAmt = filtered.reduce((acc, t) => acc + Number(t.amount || 0), 0);
+
+        return (
+          <div
+            onClick={() => setCycleListModal((prev) => ({ ...prev, open: false }))}
+            className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-t-[28px] sm:rounded-[28px] p-5 w-full max-w-md max-h-[82vh] flex flex-col gap-3 shadow-2xl text-xs"
+            >
+              <div className="flex justify-between items-start gap-2">
+                <div>
+                  <span className="text-[11px] font-bold text-slate-400 block">
+                    {paydayCycleInfo.label} · {ownerFilter} 기준
+                  </span>
+                  <h3 className="text-base font-black text-[#191F28]">
+                    {isInc ? '수입 전체 내역' : '소비 지출 전체 내역'}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCycleListModal((prev) => ({ ...prev, open: false }))}
+                  className="text-slate-400 hover:text-slate-700 p-1"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              {/* 수입 / 소비 지출 전환 + 정렬 스위치 */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="inline-flex bg-[#F2F4F6] p-1 rounded-xl font-bold text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCycleListModal((prev) => ({ ...prev, kind: 'income' }))
+                    }
+                    className={`px-3 py-1 rounded-lg transition ${
+                      isInc
+                        ? 'bg-white text-emerald-600 shadow-sm font-extrabold'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    수입
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCycleListModal((prev) => ({ ...prev, kind: 'expense' }))
+                    }
+                    className={`px-3 py-1 rounded-lg transition ${
+                      !isInc
+                        ? 'bg-white text-rose-500 shadow-sm font-extrabold'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    소비 지출
+                  </button>
+                </div>
+                <div className="inline-flex bg-[#F2F4F6] p-1 rounded-xl font-bold text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCycleListModal((prev) => ({ ...prev, sort: 'latest' }))
+                    }
+                    className={`px-2.5 py-1 rounded-lg transition ${
+                      cycleListModal.sort === 'latest'
+                        ? 'bg-white text-[#191F28] shadow-sm font-extrabold'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    최신순
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCycleListModal((prev) => ({ ...prev, sort: 'amount' }))
+                    }
+                    className={`px-2.5 py-1 rounded-lg transition ${
+                      cycleListModal.sort === 'amount'
+                        ? 'bg-white text-[#191F28] shadow-sm font-extrabold'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    금액순
+                  </button>
+                </div>
+              </div>
+
+              {/* 합계 요약 바 */}
+              <div className="bg-[#F8FAFC] rounded-2xl px-3.5 py-2.5 flex justify-between items-center">
+                <span className="font-bold text-slate-500">
+                  총 <b className="text-[#191F28]">{filtered.length}건</b>
+                </span>
+                <span
+                  className={`text-sm font-black ${
+                    isInc ? 'text-emerald-600' : 'text-rose-500'
+                  }`}
+                >
+                  {isInc ? '+' : '-'}
+                  {totalAmt.toLocaleString()}원
+                </span>
+              </div>
+
+              {/* 내역 스크롤 목록 */}
+              <div className="flex-1 overflow-y-auto flex flex-col gap-1.5 pr-0.5 min-h-[160px]">
+                {filtered.length === 0 ? (
+                  <div className="py-12 text-center text-slate-400 font-semibold">
+                    해당 기간에 등록된 {isInc ? '수입' : '소비 지출'} 내역이 없습니다.
+                  </div>
+                ) : (
+                  filtered.map((t) => {
+                    const dParts = String(t.date || '').split('-');
+                    const shortDate =
+                      dParts.length === 3
+                        ? `${Number(dParts[1])}/${Number(dParts[2])}`
+                        : t.date;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          setCycleListModal((prev) => ({ ...prev, open: false }));
+                          openEditTxModal(t);
+                        }}
+                        className="w-full flex justify-between items-center gap-2 px-3 py-2.5 bg-[#F8FAFC] hover:bg-slate-100 rounded-2xl transition text-left"
+                      >
+                        <div className="flex flex-col min-w-0 gap-0.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[10px] font-extrabold text-slate-400 shrink-0">
+                              {shortDate}
+                            </span>
+                            <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600 shrink-0">
+                              {t.owner}
+                            </span>
+                            <span className="font-bold text-[#191F28] truncate">
+                              {t.memo || t.category}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 text-[10px] text-slate-400 flex-wrap">
+                            <span>{t.category}</span>
+                            {t.paymentMethod && <span>· {t.paymentMethod}</span>}
+                            {t.isFixed && (
+                              <span className="text-[9px] bg-blue-50 text-blue-700 font-bold px-1.5 py-0.5 rounded">
+                                고정비
+                              </span>
+                            )}
+                            {t.fundingSource === '목적통장' && (
+                              <span className="text-[9px] bg-amber-50 text-amber-700 font-bold px-1.5 py-0.5 rounded">
+                                {t.linkedAccountName || '목적통장'}
+                              </span>
+                            )}
+                            {t.isSpecial && (
+                              <span className="text-[9px] bg-amber-50 text-amber-700 font-bold px-1.5 py-0.5 rounded">
+                                비정기
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <span
+                          className={`font-black shrink-0 ${
+                            isInc ? 'text-emerald-600' : 'text-[#191F28]'
+                          }`}
+                        >
+                          {isInc ? '+' : '-'}
+                          {Number(t.amount || 0).toLocaleString()}원
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
