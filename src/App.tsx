@@ -536,7 +536,8 @@ export default function App() {
       { id: 1019, name: 'S&P500 (SPY) 적립매수', amount: 1000000, category: '저축/투자', day: 21, owner: '아내', kind: '저축투자', payType: '통장이체', accountTag: '적금/투자', paymentMethod: '현금·이체' },
     ]);
   const [fixedModal, setFixedModal] = useState({ open: false, item: null });
-  const [reapplyConfirmOpen, setReapplyConfirmOpen] = useState(false);
+  const [reapplyConfirmOpen, setReapplyConfirmOpen] = useState(''); // '' | 'apply' | 'reapply'
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [paycheckPlan, setPaycheckPlan] = useState(() => ({
       payday: 21,
       wifeIncome: '300',
@@ -664,6 +665,7 @@ export default function App() {
   const [searchQuickTag, setSearchQuickTag] = useState('');
   const [searchScope, setSearchScope] = useState('month'); // 'month' | 'all'
   const [searchSort, setSearchSort] = useState('latest'); // 'latest' | 'amount'
+  const [netWorthSnapshots, setNetWorthSnapshots] = useState([]); // [{ ym, netWorth, cash, stock, realEstate, loan, savedAt }]
 
   // --- Firebase 실시간 동기화 (방 문서가 있을 때만 안전하게 읽어오며 절대 초기값으로 덮어쓰지 않음) ---
   useEffect(() => {
@@ -691,6 +693,9 @@ export default function App() {
           }
           if (typeof data.targetAsset === 'number') setTargetAsset(data.targetAsset);
           if (typeof data.monthlyBudget === 'number') setMonthlyBudget(data.monthlyBudget);
+          if (Array.isArray(data.netWorthSnapshots)) {
+            setNetWorthSnapshots(data.netWorthSnapshots);
+          }
           setSyncStatus(`실시간 함께 쓰는 중 · ${roomCode}`);
         } else {
           setSyncStatus(`연동 대기중 · ${roomCode}`);
@@ -717,6 +722,7 @@ export default function App() {
     if (overrides.taxProfile !== undefined) payload.taxProfile = overrides.taxProfile;
     if (overrides.targetAsset !== undefined) payload.targetAsset = overrides.targetAsset;
     if (overrides.monthlyBudget !== undefined) payload.monthlyBudget = overrides.monthlyBudget;
+    if (overrides.netWorthSnapshots !== undefined) payload.netWorthSnapshots = overrides.netWorthSnapshots;
 
     if (Object.keys(payload).length === 0) return;
     try {
@@ -1950,22 +1956,57 @@ ${bulkSmsText.trim()}
     return true;
   };
 
-  // --- 캘린더 계산 ---
+  // --- 캘린더 및 급여일 기준 주기(21일 ~ 다음 달 20일) 계산 ---
   const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
   const firstDayOfWeek =
     (new Date(currentYear, currentMonth - 1, 1).getDay() + 6) % 7; // 월요일=0 기준
 
-  const totalMonthIncome = monthlyTxs
+  const paydayCycleInfo = useMemo(() => {
+    const fmt = (d) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate()
+      ).padStart(2, '0')}`;
+    const safeDay = Math.min(28, Math.max(1, Number(paycheckPlan.payday) || 21));
+    if (safeDay <= 1) {
+      const startDt = new Date(currentYear, currentMonth - 1, 1);
+      const endDt = new Date(currentYear, currentMonth, 0);
+      return {
+        startStr: fmt(startDt),
+        endStr: fmt(endDt),
+        label: `${startDt.getMonth() + 1}/1 ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
+        totalDays: endDt.getDate(),
+      };
+    }
+    const startDt = new Date(currentYear, currentMonth - 1, safeDay);
+    const endDt = new Date(currentYear, currentMonth, safeDay - 1);
+    const totalDays =
+      Math.round((endDt.getTime() - startDt.getTime()) / 86400000) + 1;
+    return {
+      startStr: fmt(startDt),
+      endStr: fmt(endDt),
+      label: `${startDt.getMonth() + 1}/${startDt.getDate()} ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
+      totalDays,
+    };
+  }, [currentYear, currentMonth, paycheckPlan.payday]);
+
+  const cyclePeriodTxs = useMemo(() => {
+    return transactions.filter((t) => {
+      const d = String(t.date || '');
+      return d >= paydayCycleInfo.startStr && d <= paydayCycleInfo.endStr && matchOwner(t.owner);
+    });
+  }, [transactions, paydayCycleInfo, ownerFilter]);
+
+  const totalMonthIncome = cyclePeriodTxs
     .filter((t) => t.type === '수입')
     .reduce((a, b) => a + b.amount, 0);
-  const totalMonthExpense = monthlyTxs
+  const totalMonthExpense = cyclePeriodTxs
     .filter(isRealExpenseTx)
     .reduce((a, b) => a + b.amount, 0);
-  const avgDailyExpense = Math.round(totalMonthExpense / daysInMonth);
+  const avgDailyExpense = Math.round(totalMonthExpense / Math.max(1, paydayCycleInfo.totalDays));
 
   const maxExpenseDayInfo = useMemo(() => {
     const map = {};
-    monthlyTxs
+    cyclePeriodTxs
       .filter(isRealExpenseTx)
       .forEach((t) => {
         map[t.date] = (map[t.date] || 0) + t.amount;
@@ -1975,11 +2016,12 @@ ${bulkSmsText.trim()}
     Object.entries(map).forEach(([d, amt]) => {
       if (amt > maxAmt) {
         maxAmt = amt;
-        maxDate = `${Number(d.split('-')[2])}일`;
+        const parts = d.split('-');
+        maxDate = `${Number(parts[1])}/${Number(parts[2])}`;
       }
     });
     return { maxDate, maxAmt };
-  }, [monthlyTxs]);
+  }, [cyclePeriodTxs]);
 
   // --- 리포트 계산 ---
   const reportTxs = useMemo(() => {
@@ -2151,20 +2193,85 @@ ${bulkSmsText.trim()}
     return totalPrevEval > 0 ? ((totalCurrentEval - totalPrevEval) / totalPrevEval) * 100 : 0;
   }, [stocks]);
 
-  // 최근 6개월 순자산 변동 추이 (자동 연산 - 이제 netWorth가 정상 참조됨)
+  // 최근 6개월 순자산 변동 추이 (저장된 월별 실제 스냅샷 최우선 반영 · 미기록 달만 추정치 보조)
   const netWorthTrend = useMemo(() => {
+    const snapMap = {};
+    netWorthSnapshots.forEach((s) => {
+      if (s && s.ym) snapMap[s.ym] = s;
+    });
+
     const len = sixMonthTrend.length;
-    const history = new Array(len);
-    history[len - 1] = netWorth;
+    const estHistory = new Array(len);
+    estHistory[len - 1] = netWorth;
     for (let i = len - 2; i >= 0; i--) {
       const nextSurplus = sixMonthTrend[i + 1].surplus;
-      history[i] = history[i + 1] - (nextSurplus > 0 ? nextSurplus : 0);
+      estHistory[i] = estHistory[i + 1] - (nextSurplus > 0 ? nextSurplus : 0);
     }
-    return sixMonthTrend.map((item, idx) => ({
-      ...item,
-      netWorth: history[idx] || 0,
-    }));
-  }, [sixMonthTrend, netWorth]);
+
+    return sixMonthTrend.map((item, idx) => {
+      const ym = `${item.year}-${String(item.month).padStart(2, '0')}`;
+      const snap = snapMap[ym];
+      if (snap && ownerFilter === '전체') {
+        return {
+          ...item,
+          ym,
+          netWorth: Number(snap.netWorth || 0),
+          isRealSnapshot: true,
+          snapshotDetail: snap,
+        };
+      }
+      return {
+        ...item,
+        ym,
+        netWorth: estHistory[idx] || 0,
+        isRealSnapshot: false,
+        snapshotDetail: null,
+      };
+    });
+  }, [sixMonthTrend, netWorth, netWorthSnapshots, ownerFilter]);
+
+  const todayYm = `${todayInfo.year}-${String(todayInfo.month).padStart(2, '0')}`;
+  const hasTodaySnapshot = useMemo(
+    () => netWorthSnapshots.some((s) => s && s.ym === todayYm),
+    [netWorthSnapshots, todayYm]
+  );
+
+  // 이번 달 실제 순자산 스냅샷 저장/갱신 (우리 집 전체 실제 자산 합계 기준)
+  const handleSaveNetWorthSnapshot = () => {
+    const fullCash = accounts.reduce((a, b) => a + Number(b.balance || 0), 0);
+    const fullRealEstate = realEstates.reduce((a, b) => a + Number(b.amount || 0), 0);
+    const fullLoan = loans.reduce((a, b) => a + Number(b.amount || 0), 0);
+    const fullStock = stocks.reduce(
+      (a, b) => a + Number(b.shares || 0) * Number(b.currentPrice || b.avgPrice || 0),
+      0
+    );
+    const fullNetWorth = fullCash + fullRealEstate + fullStock - fullLoan;
+    const entry = {
+      ym: todayYm,
+      netWorth: Math.round(fullNetWorth),
+      cash: Math.round(fullCash),
+      stock: Math.round(fullStock),
+      realEstate: Math.round(fullRealEstate),
+      loan: Math.round(fullLoan),
+      savedAt: todayInfo.dateStr,
+    };
+    const next = [
+      ...netWorthSnapshots.filter((s) => s && s.ym !== todayYm),
+      entry,
+    ].sort((a, b) => a.ym.localeCompare(b.ym));
+    setNetWorthSnapshots(next);
+    syncToCloud({ netWorthSnapshots: next });
+    alert(
+      `${todayInfo.year}년 ${todayInfo.month}월 실제 순자산 스냅샷(${entry.netWorth.toLocaleString()}원)이 저장되었습니다.`
+    );
+  };
+
+  const handleDeleteNetWorthSnapshot = (ym) => {
+    if (!window.confirm(`${ym} 월의 순자산 스냅샷 기록을 삭제할까요?`)) return;
+    const next = netWorthSnapshots.filter((s) => s && s.ym !== ym);
+    setNetWorthSnapshots(next);
+    syncToCloud({ netWorthSnapshots: next });
+  };
 
   const latestNetDiff = netWorthTrend.length >= 2
     ? netWorthTrend[netWorthTrend.length - 1].netWorth - netWorthTrend[netWorthTrend.length - 2].netWorth
@@ -2811,11 +2918,6 @@ ${bulkSmsText.trim()}
     const targetAccountName = matchedTargetAcc
       ? `${matchedTargetAcc.bank ? matchedTargetAcc.bank + ' ' : ''}${matchedTargetAcc.name}`.trim()
       : '';
-    const rawAccountTag = String(form.get('accountTag') || '');
-    const kindChanged = Boolean(fixedModal.item && fixedModal.item.kind !== kind);
-    const accountTagUnchanged = Boolean(
-      fixedModal.item && rawAccountTag === (fixedModal.item.accountTag || '')
-    );
     const autoAccountTag =
       kind === '저축투자'
         ? '적금/투자'
@@ -2824,10 +2926,7 @@ ${bulkSmsText.trim()}
         : owner === '아내'
         ? '우리(아내고정)'
         : '토스(남편고정)';
-    const accountTag =
-      !rawAccountTag || (kindChanged && accountTagUnchanged)
-        ? autoAccountTag
-        : rawAccountTag;
+    const accountTag = autoAccountTag;
     let rawAmount = Number(form.get('amount') || 0);
     if (linkedLoanId) {
       const ln = loans.find((l) => String(l.id) === linkedLoanId);
@@ -2882,6 +2981,17 @@ ${bulkSmsText.trim()}
   };
 
   const handleApplyFixedExpensesToMonth = () => {
+    if (fixedExpenses.length === 0 && paycheckSummary.totalIncome === 0) {
+      setApplyBannerMsg(
+        '먼저 [설정] 탭에서 월급과 고정 항목을 등록한 뒤 [고정 루틴 저장하기]를 눌러주세요.'
+      );
+      return;
+    }
+    setReapplyConfirmOpen('apply');
+  };
+
+  const executeApplyFixedExpensesToMonth = () => {
+    setReapplyConfirmOpen('');
     if (fixedExpenses.length === 0 && paycheckSummary.totalIncome === 0) {
       setApplyBannerMsg(
         '먼저 [설정] 탭에서 월급과 고정 항목을 등록한 뒤 [고정 루틴 저장하기]를 눌러주세요.'
@@ -3088,11 +3198,11 @@ ${bulkSmsText.trim()}
       alert('먼저 [설정] 또는 [월급루틴]에서 고정 수입·지출을 설정해 주세요.');
       return;
     }
-    setReapplyConfirmOpen(true);
+    setReapplyConfirmOpen('reapply');
   };
 
   const executeReapplyMonthRoutine = () => {
-    setReapplyConfirmOpen(false);
+    setReapplyConfirmOpen('');
     if (fixedExpenses.length === 0 && paycheckSummary.totalIncome === 0) {
       alert('먼저 [설정] 또는 [월급루틴]에서 고정 수입·지출을 설정해 주세요.');
       return;
@@ -3994,7 +4104,8 @@ ${bulkSmsText.trim()}
               )}
             </div>
 
-            {/* 🔍 스마트 내역 검색 & 원터치 필터 바 */}
+            {/* 🔍 스마트 내역 검색 & 원터치 필터 바 (평소엔 접힘 · 돋보기 클릭 시 펼침) */}
+            {(isSearchOpen || isSearching) && (
             <div className="bg-white rounded-3xl p-4 shadow-[0_4px_20px_rgba(0,0,0,0.03)] border border-slate-100/80 flex flex-col gap-3">
               <div className="relative flex items-center">
                 <Search
@@ -4008,18 +4119,20 @@ ${bulkSmsText.trim()}
                   placeholder="쿠팡, 병원, 택시, 메모 등 내역 검색..."
                   className="w-full pl-9 pr-20 py-2.5 bg-slate-50 border border-slate-200/80 rounded-2xl text-xs font-bold text-slate-800 placeholder:font-medium placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15 transition-all"
                 />
-                {(searchQuery || searchQuickTag) && (
-                  <button
-                    type="button"
-                    onClick={() => {
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (searchQuery || searchQuickTag) {
                       setSearchQuery('');
                       setSearchQuickTag('');
-                    }}
-                    className="absolute right-2.5 text-[11px] bg-slate-200/80 hover:bg-slate-300 text-slate-600 font-bold px-2 py-1 rounded-xl flex items-center gap-0.5 transition"
-                  >
-                    <X size={12} /> 초기화
-                  </button>
-                )}
+                    } else {
+                      setIsSearchOpen(false);
+                    }
+                  }}
+                  className="absolute right-2.5 text-[11px] bg-slate-200/80 hover:bg-slate-300 text-slate-600 font-bold px-2 py-1 rounded-xl flex items-center gap-0.5 transition"
+                >
+                  <X size={12} /> {searchQuery || searchQuickTag ? '초기화' : '닫기'}
+                </button>
               </div>
 
               {/* 원터치 추천 태그 칩 */}
@@ -4199,6 +4312,7 @@ ${bulkSmsText.trim()}
                 </div>
               )}
             </div>
+            )}
 
             {/* 상단 타이틀 및 월 이동 바 */}
             <div className="bg-white rounded-3xl p-5 shadow-[0_4px_20px_rgba(0,0,0,0.03)] border border-slate-100/80 flex flex-col gap-3">
@@ -4207,17 +4321,29 @@ ${bulkSmsText.trim()}
                   <span className="text-[11px] font-bold text-emerald-600 block">
                     이번 달 소비 흐름
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <h2 className="text-xl font-black text-slate-900">가계부 달력</h2>
                     <button
+                      type="button"
                       onClick={() => {
                         setCurrentYear(todayInfo.year);
                         setCurrentMonth(todayInfo.month);
                         setSelectedDate(todayInfo.dateStr);
                       }}
-                      className="text-[10px] bg-slate-100 text-slate-600 px-2.5 py-0.5 rounded-full font-bold hover:bg-slate-200 transition"
+                      className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full font-bold hover:bg-slate-200 transition"
                     >
-                      오늘로 이동
+                      오늘
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsSearchOpen((prev) => !prev)}
+                      className={`text-[10px] px-2 py-0.5 rounded-full font-bold flex items-center gap-1 transition ${
+                        isSearchOpen || isSearching
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      <Search size={11} /> 검색
                     </button>
                   </div>
                 </div>
@@ -4336,11 +4462,11 @@ ${bulkSmsText.trim()}
               </div>
             </div>
 
-            {/* 달력 바로 아래 2x2 요약 카드 */}
+            {/* 달력 바로 아래 2x2 요약 카드 (21일 ~ 다음 달 20일 주기 통일) */}
             <div className="grid grid-cols-2 gap-2.5">
               <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
                 <span className="text-[11px] text-gray-400 font-bold block">
-                  이번 달 수입
+                  수입 ({paydayCycleInfo.label})
                 </span>
                 <span className="text-base font-black text-emerald-600">
                   +{totalMonthIncome.toLocaleString()}원
@@ -4348,7 +4474,7 @@ ${bulkSmsText.trim()}
               </div>
               <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
                 <span className="text-[11px] text-gray-400 font-bold block">
-                  이번 달 지출
+                  소비 지출 ({paydayCycleInfo.label})
                 </span>
                 <span className="text-base font-black text-red-500">
                   -{totalMonthExpense.toLocaleString()}원
@@ -4356,7 +4482,7 @@ ${bulkSmsText.trim()}
               </div>
               <div className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100">
                 <span className="text-[11px] text-gray-400 font-bold block">
-                  하루 평균 지출
+                  하루 평균 소비
                 </span>
                 <span className="text-base font-black text-gray-800">
                   {avgDailyExpense.toLocaleString()}원
@@ -4734,7 +4860,7 @@ ${bulkSmsText.trim()}
                 {[
                   { id: 'summary', label: '소비 결산' },
                   { id: 'fixed', label: '월급루틴·카드정산' },
-                  { id: 'tax', label: '연말정산·자산' },
+                  { id: 'tax', label: '연말정산' },
                 ].map((tab) => (
                   <button
                     key={tab.id}
@@ -5602,234 +5728,6 @@ ${bulkSmsText.trim()}
                     </div>
                   )}
                 </div>
-
-                {/* 금융자산(주식·ETF) 전월 대비 손익 카드 */}
-                <div className="bg-[#191F28] text-white rounded-[26px] p-5 shadow-[0_8px_24px_rgba(25,31,40,0.12)] flex flex-col gap-3.5">
-                  <div className="flex justify-between items-center">
-                    <div className="flex items-center gap-2">
-                      <TrendingUp size={15} className="text-emerald-400" />
-                      <span className="text-xs font-extrabold text-white">
-                        금융자산(주식·ETF) 전월 대비 변동
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => syncRealTimeStockPrices(false)}
-                        disabled={isStockSyncing}
-                        className="text-[11px] bg-white/10 hover:bg-white/20 text-emerald-300 font-bold px-2.5 py-1 rounded-full transition flex items-center gap-1 disabled:opacity-40"
-                      >
-                        <RefreshCw size={11} className={isStockSyncing ? 'animate-spin' : ''} />
-                        {isStockSyncing ? '조회중' : '시세 갱신'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setIsStockDetailOpen(!isStockDetailOpen)}
-                        className="text-[11px] bg-white/10 hover:bg-white/20 text-white/80 font-bold px-2.5 py-1 rounded-full transition"
-                      >
-                        {isStockDetailOpen ? '접기' : '종목별'}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="flex justify-between items-end">
-                    <div>
-                      <span className="text-[11px] text-slate-400 block font-medium">
-                        지난달 대비 평가손익
-                      </span>
-                      <span
-                        className={`text-xl font-black tracking-tight ${
-                          stockMonthDiff >= 0 ? 'text-emerald-400' : 'text-blue-400'
-                        }`}
-                      >
-                        {stockMonthDiff >= 0 ? '+' : ''}
-                        {(stockMonthDiff / 10000).toFixed(1)}만원 (
-                        {stockMonthDiffRate >= 0 ? '+' : ''}
-                        {stockMonthDiffRate.toFixed(1)}%)
-                      </span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-[11px] text-slate-400 block font-medium">
-                        총 평가금액
-                      </span>
-                      <span className="text-sm font-extrabold text-white">
-                        {Math.round(
-                          stocks.reduce(
-                            (acc, s) =>
-                              acc + (s.shares || 0) * (s.currentPrice || s.avgPrice || 0),
-                            0
-                          ) / 10000
-                        ).toLocaleString()}
-                        만원
-                      </span>
-                    </div>
-                  </div>
-
-                  {isStockDetailOpen && (
-                    <div className="mt-1 pt-3 border-t border-white/10 flex flex-col gap-2">
-                      {stocks.map((st) => {
-                        const prevPrice = getStockPrevPrice(st);
-                        const hasPrev = typeof prevPrice === 'number' && prevPrice > 0;
-                        const diff =
-                          hasPrev && st.currentPrice
-                            ? (st.currentPrice - prevPrice) * (st.shares || 0)
-                            : null;
-                        const rate =
-                          hasPrev && st.currentPrice
-                            ? ((st.currentPrice - prevPrice) / prevPrice) * 100
-                            : null;
-                        return (
-                          <div
-                            key={st.id}
-                            className="flex justify-between items-center text-xs bg-white/5 px-3 py-2.5 rounded-2xl"
-                          >
-                            <div>
-                              <span className="font-bold text-white block">{st.name}</span>
-                              <span className="text-[10px] text-slate-400 font-medium">
-                                {st.shares}주 {hasPrev ? `· 전월 ${prevPrice.toLocaleString()}원` : ''}
-                              </span>
-                            </div>
-                            <div className="text-right">
-                              {hasPrev && diff !== null ? (
-                                <>
-                                  <span
-                                    className={`font-black text-xs block ${
-                                      diff >= 0 ? 'text-emerald-400' : 'text-blue-400'
-                                    }`}
-                                  >
-                                    {diff >= 0 ? '+' : ''}
-                                    {(diff / 10000).toFixed(1)}만원 ({rate >= 0 ? '+' : ''}
-                                    {rate.toFixed(1)}%)
-                                  </span>
-                                  <span className="text-[10px] text-slate-400">
-                                    현재 {st.currentPrice?.toLocaleString()}원
-                                  </span>
-                                </>
-                              ) : (
-                                <span className="text-[11px] text-slate-300 font-medium">
-                                  현재 {st.currentPrice ? `${st.currentPrice.toLocaleString()}원` : '-'}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                {/* 순자산 성장 흐름 곡선 차트 */}
-                <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
-                  <div className="flex justify-between items-start">
-                    <div>
-                      <span className="text-xs font-bold text-slate-400 block">
-                        순자산 성장 흐름
-                      </span>
-                      <span className="text-xl font-black text-[#191F28] tracking-tight">
-                        {Math.round(netWorth / 10000).toLocaleString()}만원
-                      </span>
-                    </div>
-                    <span
-                      className={`text-[11px] font-extrabold px-2.5 py-1 rounded-full ${
-                        latestNetDiff >= 0
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-rose-50 text-rose-600'
-                      }`}
-                    >
-                      전월비 {latestNetDiff >= 0 ? '+' : '-'}
-                      {Math.abs(latestNetDiff / 10000).toFixed(0)}만원
-                    </span>
-                  </div>
-
-                  {(() => {
-                    const minNet = Math.min(...netWorthTrend.map((n) => n.netWorth));
-                    const maxNet = Math.max(...netWorthTrend.map((n) => n.netWorth));
-                    const range = Math.max(100000, maxNet - minNet);
-                    const pts = netWorthTrend.map((item, i) => {
-                      const x = 25 + i * 54;
-                      const ratio = range > 0 ? (item.netWorth - minNet) / range : 0.5;
-                      const y = 90 - ratio * 60;
-                      return { ...item, x, y, idx: i };
-                    });
-                    const pathD = pts.reduce((acc, p, i, a) => {
-                      if (i === 0) return `M ${p.x} ${p.y}`;
-                      const prev = a[i - 1];
-                      const cx1 = prev.x + (p.x - prev.x) / 2;
-                      const cx2 = prev.x + (p.x - prev.x) / 2;
-                      return `${acc} C ${cx1} ${prev.y}, ${cx2} ${p.y}, ${p.x} ${p.y}`;
-                    }, '');
-                    const areaD = `${pathD} L ${pts[pts.length - 1].x} 110 L ${pts[0].x} 110 Z`;
-                    const curSel = pts[selectedTrendIndex] || pts[pts.length - 1];
-
-                    return (
-                      <div className="bg-[#F8FAFC] rounded-2xl p-3.5 flex flex-col gap-1.5">
-                        <div className="flex justify-between items-center text-xs px-1">
-                          <span className="font-extrabold text-slate-500">
-                            {curSel.label} 순자산
-                          </span>
-                          <span className="font-black text-[#191F28]">
-                            {curSel.netWorth.toLocaleString()}원
-                          </span>
-                        </div>
-                        <div className="relative w-full h-28 pt-1">
-                          <svg viewBox="0 0 320 120" className="w-full h-full overflow-visible">
-                            <defs>
-                              <linearGradient id="cleanNetGrad" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="0%" stopColor="#10b981" stopOpacity="0.25" />
-                                <stop offset="100%" stopColor="#10b981" stopOpacity="0.0" />
-                              </linearGradient>
-                            </defs>
-                            <path d={areaD} fill="url(#cleanNetGrad)" />
-                            <path
-                              d={pathD}
-                              fill="none"
-                              stroke="#10b981"
-                              strokeWidth="3"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            />
-                            {pts.map((p) => {
-                              const isSelected = selectedTrendIndex === p.idx;
-                              return (
-                                <g
-                                  key={p.idx}
-                                  className="cursor-pointer"
-                                  onClick={() => setSelectedTrendIndex(p.idx)}
-                                >
-                                  <circle cx={p.x} cy={p.y} r="14" fill="transparent" />
-                                  <circle
-                                    cx={p.x}
-                                    cy={p.y}
-                                    r={isSelected ? '5.5' : '3.5'}
-                                    fill={isSelected ? '#191F28' : '#10b981'}
-                                    stroke="#ffffff"
-                                    strokeWidth="2"
-                                  />
-                                </g>
-                              );
-                            })}
-                          </svg>
-                        </div>
-                        <div className="grid grid-cols-6 text-center pt-1">
-                          {pts.map((p) => (
-                            <button
-                              key={p.idx}
-                              type="button"
-                              onClick={() => setSelectedTrendIndex(p.idx)}
-                              className={`text-[11px] font-bold transition-all ${
-                                selectedTrendIndex === p.idx
-                                  ? 'text-[#191F28] font-black'
-                                  : 'text-slate-400 hover:text-slate-700'
-                              }`}
-                            >
-                              {p.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    );
-                  })()}
-                </div>
               </div>
             )}
           </div>
@@ -5921,6 +5819,286 @@ ${bulkSmsText.trim()}
                   </span>
                 </div>
               </div>
+            </div>
+
+            {/* 순자산 성장 흐름 곡선 차트 (실제 월별 스냅샷 기반 · 자산 탭 통합) */}
+            <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
+              <div className="flex justify-between items-start gap-2">
+                <div>
+                  <span className="text-xs font-bold text-slate-400 block">
+                    순자산 성장 흐름
+                    {netWorthSnapshots.length > 0 && (
+                      <span className="text-emerald-600 ml-1">
+                        · 스냅샷 {netWorthSnapshots.length}개월 기록됨
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-xl font-black text-[#191F28] tracking-tight">
+                    {Math.round(netWorth / 10000).toLocaleString()}만원
+                  </span>
+                </div>
+                <div className="flex flex-col items-end gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleSaveNetWorthSnapshot}
+                    className="text-[11px] font-extrabold px-2.5 py-1 rounded-full bg-[#191F28] text-emerald-300 hover:bg-slate-800 transition"
+                  >
+                    {hasTodaySnapshot
+                      ? `${todayInfo.month}월 스냅샷 갱신`
+                      : `${todayInfo.month}월 스냅샷 저장`}
+                  </button>
+                  <span
+                    className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
+                      latestNetDiff >= 0
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : 'bg-rose-50 text-rose-600'
+                    }`}
+                  >
+                    전월비 {latestNetDiff >= 0 ? '+' : '-'}
+                    {Math.abs(latestNetDiff / 10000).toFixed(0)}만원
+                  </span>
+                </div>
+              </div>
+
+              {(() => {
+                const minNet = Math.min(...netWorthTrend.map((n) => n.netWorth));
+                const maxNet = Math.max(...netWorthTrend.map((n) => n.netWorth));
+                const range = Math.max(100000, maxNet - minNet);
+                const pts = netWorthTrend.map((item, i) => {
+                  const x = 25 + i * 54;
+                  const ratio = range > 0 ? (item.netWorth - minNet) / range : 0.5;
+                  const y = 90 - ratio * 60;
+                  return { ...item, x, y, idx: i };
+                });
+                const pathD = pts.reduce((acc, p, i, a) => {
+                  if (i === 0) return `M ${p.x} ${p.y}`;
+                  const prev = a[i - 1];
+                  const cx1 = prev.x + (p.x - prev.x) / 2;
+                  const cx2 = prev.x + (p.x - prev.x) / 2;
+                  return `${acc} C ${cx1} ${prev.y}, ${cx2} ${p.y}, ${p.x} ${p.y}`;
+                }, '');
+                const areaD = `${pathD} L ${pts[pts.length - 1].x} 110 L ${pts[0].x} 110 Z`;
+                const curSel = pts[selectedTrendIndex] || pts[pts.length - 1];
+
+                return (
+                  <div className="bg-[#F8FAFC] rounded-2xl p-3.5 flex flex-col gap-1.5">
+                    <div className="flex justify-between items-center text-xs px-1 gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-extrabold text-slate-500">
+                          {curSel.label} 순자산
+                        </span>
+                        <span
+                          className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-full ${
+                            curSel.isRealSnapshot
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-slate-200 text-slate-500'
+                          }`}
+                        >
+                          {curSel.isRealSnapshot ? '실제 기록' : '추정치'}
+                        </span>
+                      </div>
+                      <span className="font-black text-[#191F28]">
+                        {curSel.netWorth.toLocaleString()}원
+                      </span>
+                    </div>
+                    {curSel.isRealSnapshot && curSel.snapshotDetail && (
+                      <div className="flex justify-between items-center text-[10px] text-slate-500 px-1 flex-wrap gap-1">
+                        <span>
+                          현금 {Math.round(curSel.snapshotDetail.cash / 10000).toLocaleString()}만 · 주식{' '}
+                          {Math.round(curSel.snapshotDetail.stock / 10000).toLocaleString()}만 · 보증금{' '}
+                          {Math.round(curSel.snapshotDetail.realEstate / 10000).toLocaleString()}만 · 대출 -
+                          {Math.round(curSel.snapshotDetail.loan / 10000).toLocaleString()}만
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteNetWorthSnapshot(curSel.ym)}
+                          className="text-rose-400 hover:text-rose-600 font-bold"
+                        >
+                          기록 삭제
+                        </button>
+                      </div>
+                    )}
+                    <div className="relative w-full h-28 pt-1">
+                      <svg viewBox="0 0 320 120" className="w-full h-full overflow-visible">
+                        <defs>
+                          <linearGradient id="cleanNetGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor="#10b981" stopOpacity="0.25" />
+                            <stop offset="100%" stopColor="#10b981" stopOpacity="0.0" />
+                          </linearGradient>
+                        </defs>
+                        <path d={areaD} fill="url(#cleanNetGrad)" />
+                        <path
+                          d={pathD}
+                          fill="none"
+                          stroke="#10b981"
+                          strokeWidth="3"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                        {pts.map((p) => {
+                          const isSelected = selectedTrendIndex === p.idx;
+                          return (
+                            <g
+                              key={p.idx}
+                              className="cursor-pointer"
+                              onClick={() => setSelectedTrendIndex(p.idx)}
+                            >
+                              <circle cx={p.x} cy={p.y} r="14" fill="transparent" />
+                              <circle
+                                cx={p.x}
+                                cy={p.y}
+                                r={isSelected ? '5.5' : p.isRealSnapshot ? '4.5' : '3'}
+                                fill={
+                                  isSelected
+                                    ? '#191F28'
+                                    : p.isRealSnapshot
+                                    ? '#059669'
+                                    : '#94a3b8'
+                                }
+                                stroke="#ffffff"
+                                strokeWidth="2"
+                              />
+                            </g>
+                          );
+                        })}
+                      </svg>
+                    </div>
+                    <div className="grid grid-cols-6 text-center pt-1">
+                      {pts.map((p) => (
+                        <button
+                          key={p.idx}
+                          type="button"
+                          onClick={() => setSelectedTrendIndex(p.idx)}
+                          className={`text-[11px] font-bold transition-all ${
+                            selectedTrendIndex === p.idx
+                              ? 'text-[#191F28] font-black'
+                              : p.isRealSnapshot
+                              ? 'text-emerald-700 hover:text-emerald-900'
+                              : 'text-slate-400 hover:text-slate-700'
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* 금융자산(주식·ETF) 전월 대비 변동 카드 (자산 탭으로 통합) */}
+            <div className="bg-[#191F28] text-white rounded-[26px] p-5 shadow-[0_8px_24px_rgba(25,31,40,0.12)] flex flex-col gap-3.5">
+              <div className="flex justify-between items-center">
+                <div className="flex items-center gap-2">
+                  <TrendingUp size={15} className="text-emerald-400" />
+                  <span className="text-xs font-extrabold text-white">
+                    금융자산(주식·ETF) 전월 대비 변동
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => syncRealTimeStockPrices(false)}
+                    disabled={isStockSyncing}
+                    className="text-[11px] bg-white/10 hover:bg-white/20 text-emerald-300 font-bold px-2.5 py-1 rounded-full transition flex items-center gap-1 disabled:opacity-40"
+                  >
+                    <RefreshCw size={11} className={isStockSyncing ? 'animate-spin' : ''} />
+                    {isStockSyncing ? '조회중' : '시세 갱신'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsStockDetailOpen(!isStockDetailOpen)}
+                    className="text-[11px] bg-white/10 hover:bg-white/20 text-white/80 font-bold px-2.5 py-1 rounded-full transition"
+                  >
+                    {isStockDetailOpen ? '접기' : '종목별'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex justify-between items-end">
+                <div>
+                  <span className="text-[11px] text-slate-400 block font-medium">
+                    지난달 대비 평가손익
+                  </span>
+                  <span
+                    className={`text-xl font-black tracking-tight ${
+                      stockMonthDiff >= 0 ? 'text-emerald-400' : 'text-blue-400'
+                    }`}
+                  >
+                    {stockMonthDiff >= 0 ? '+' : ''}
+                    {(stockMonthDiff / 10000).toFixed(1)}만원 (
+                    {stockMonthDiffRate >= 0 ? '+' : ''}
+                    {stockMonthDiffRate.toFixed(1)}%)
+                  </span>
+                </div>
+                <div className="text-right">
+                  <span className="text-[11px] text-slate-400 block font-medium">
+                    총 평가금액
+                  </span>
+                  <span className="text-sm font-extrabold text-white">
+                    {Math.round(
+                      stocks.reduce(
+                        (acc, s) =>
+                          acc + (s.shares || 0) * (s.currentPrice || s.avgPrice || 0),
+                        0
+                      ) / 10000
+                    ).toLocaleString()}
+                    만원
+                  </span>
+                </div>
+              </div>
+
+              {isStockDetailOpen && (
+                <div className="mt-1 pt-3 border-t border-white/10 flex flex-col gap-2">
+                  {stocks.map((st) => {
+                    const prevPrice = getStockPrevPrice(st);
+                    const hasPrev = typeof prevPrice === 'number' && prevPrice > 0;
+                    const diff =
+                      hasPrev && st.currentPrice
+                        ? (st.currentPrice - prevPrice) * (st.shares || 0)
+                        : null;
+                    const rate =
+                      hasPrev && st.currentPrice
+                        ? ((st.currentPrice - prevPrice) / prevPrice) * 100
+                        : null;
+                    return (
+                      <div
+                        key={st.id}
+                        className="flex justify-between items-center text-xs bg-white/5 px-3 py-2.5 rounded-2xl"
+                      >
+                        <div>
+                          <span className="font-bold text-white block">{st.name}</span>
+                          <span className="text-[10px] text-slate-400 font-medium">
+                            {st.shares}주 {hasPrev ? `· 전월 ${prevPrice.toLocaleString()}원` : ''}
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          {hasPrev && diff !== null ? (
+                            <>
+                              <span
+                                className={`font-black text-xs block ${
+                                  diff >= 0 ? 'text-emerald-400' : 'text-blue-400'
+                                }`}
+                              >
+                                {diff >= 0 ? '+' : ''}
+                                {(diff / 10000).toFixed(1)}만원 ({rate >= 0 ? '+' : ''}
+                                {rate.toFixed(1)}%)
+                              </span>
+                              <span className="text-[10px] text-slate-400">
+                                현재 {st.currentPrice?.toLocaleString()}원
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-[11px] text-slate-300 font-medium">
+                              현재 {st.currentPrice ? `${st.currentPrice.toLocaleString()}원` : '-'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {/* ★ [신규] 우리 집 자산 구성비 도넛 & 명의별 비중 바 */}
@@ -6665,48 +6843,6 @@ ${bulkSmsText.trim()}
                   저장
                 </button>
               </div>
-            </div>
-
-            {/* 설정 탭에서도 통장/대출/주식 한눈에 수정하기 */}
-            <div className="bg-white rounded-[24px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3">
-              <div className="flex justify-between items-center">
-                <span className="text-sm font-black text-[#191F28]">
-                  등록된 통장·계좌 관리
-                </span>
-                <button
-                  onClick={() => setAccountModal({ open: true, item: null })}
-                  className="text-xs bg-[#191F28] text-white hover:bg-slate-800 transition px-3 py-1.5 rounded-xl font-bold"
-                >
-                  + 추가
-                </button>
-              </div>
-              {accounts.map((acc) => (
-                <div
-                  key={acc.id}
-                  className="flex justify-between items-center text-xs py-2.5 border-b border-slate-100 last:border-b-0"
-                >
-                  <span className="font-bold text-slate-800">
-                    [{acc.owner}] {acc.bank} · {acc.name}
-                  </span>
-                  <div className="flex items-center gap-2.5">
-                    <span className="font-extrabold text-[#191F28]">
-                      {acc.balance.toLocaleString()}원
-                    </span>
-                    <button
-                      onClick={() => setAccountModal({ open: true, item: acc })}
-                      className="text-emerald-600 font-bold"
-                    >
-                      수정
-                    </button>
-                    <button
-                      onClick={() => deleteAccount(acc.id)}
-                      className="text-rose-500 font-bold"
-                    >
-                      삭제
-                    </button>
-                  </div>
-                </div>
-              ))}
             </div>
           </div>
         )}
@@ -7992,7 +8128,7 @@ ${bulkSmsText.trim()}
             {accounts.length > 0 && (
               <div className="flex flex-col gap-1 bg-emerald-50/70 rounded-xl p-2.5">
                 <label className="text-[10px] font-extrabold text-emerald-700">
-                  입금 통장 연동 (선택 · 루틴 반영 시 해당 통장 잔액에 자동 합산)
+                  입금 통장 선택 (선택 · 루틴 반영 시 해당 통장 잔액에 자동 합산)
                 </label>
                 <select
                   name="targetAccountId"
@@ -8008,29 +8144,17 @@ ${bulkSmsText.trim()}
                 </select>
               </div>
             )}
-            <div className="grid grid-cols-2 gap-2">
-              <select
-                name="accountTag"
-                defaultValue={fixedModal.item?.accountTag || '토스(남편고정)'}
-                className="border border-slate-200 rounded-xl px-3 py-2 font-bold bg-white"
-              >
-                <option value="토스(남편고정)">토스 (남편 고정)</option>
-                <option value="우리(아내고정)">우리 (아내 고정)</option>
-                <option value="카카오(경조사/부모님)">카카오 (경조사/부모님)</option>
-                <option value="적금/투자">적금·투자 계좌</option>
-              </select>
+            <div className="grid grid-cols-3 gap-2">
               <input
                 name="day"
                 type="number"
                 min="1"
                 max="31"
                 defaultValue={fixedModal.item?.day || paycheckPlan.payday || 21}
-                placeholder="매월 결제일 (1~31)"
+                placeholder="결제일"
                 className="border border-slate-200 rounded-xl px-3 py-2 font-bold"
                 required
               />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
               <select
                 name="owner"
                 defaultValue={fixedModal.item?.owner || '공동'}
@@ -8062,26 +8186,26 @@ ${bulkSmsText.trim()}
         </div>
       )}
 
-      {/* 7) 최신 설정 일괄 재반영 O/X 확인 모달 */}
-      {reapplyConfirmOpen && (
+      {/* 7) 월급·고정 루틴 반영/재반영 O/X 확인 모달 (가계부 · 리포트 양쪽 공통) */}
+      {Boolean(reapplyConfirmOpen) && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-[28px] p-5 w-full max-w-sm flex flex-col gap-3.5 shadow-xl text-xs">
             <div className="flex justify-between items-center">
               <span className="font-black text-sm text-[#191F28]">
-                {monthRoutineTxs.length > 0
+                {reapplyConfirmOpen === 'reapply' && monthRoutineTxs.length > 0
                   ? `${currentMonth}월 최신 설정으로 재반영할까요?`
-                  : `${currentMonth}월 월급·고정을 반영할까요?`}
+                  : `${currentMonth}월 월급·고정을 일괄 반영할까요?`}
               </span>
               <button
                 type="button"
-                onClick={() => setReapplyConfirmOpen(false)}
+                onClick={() => setReapplyConfirmOpen('')}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X size={18} />
               </button>
             </div>
             <div className="bg-[#F8FAFC] rounded-2xl p-3.5 text-slate-600 leading-relaxed font-medium">
-              {monthRoutineTxs.length > 0 ? (
+              {reapplyConfirmOpen === 'reapply' && monthRoutineTxs.length > 0 ? (
                 <>
                   현재 {currentMonth}월에 반영된 고정 수입·지출{' '}
                   <b className="text-[#191F28]">{monthRoutineTxs.length}건</b>이 최신 설정으로 덮어씌워집니다.
@@ -8090,21 +8214,25 @@ ${bulkSmsText.trim()}
                 </>
               ) : (
                 <>
-                  {currentMonth}월 달력({currentPaydayInfo.label} 급여일 기준)에 최신 월급과 고정 루틴 항목을 일괄 반영합니다.
+                  {currentMonth}월 가계부({currentPaydayInfo.label} 급여일 기준)에 아직 등록되지 않은 월급·고정 루틴 항목을 일괄 반영합니다.
                 </>
               )}
             </div>
             <div className="grid grid-cols-2 gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setReapplyConfirmOpen(false)}
+                onClick={() => setReapplyConfirmOpen('')}
                 className="py-2.5 rounded-xl font-extrabold bg-[#F2F4F6] text-slate-700 hover:bg-slate-200 transition"
               >
                 X 취소
               </button>
               <button
                 type="button"
-                onClick={executeReapplyMonthRoutine}
+                onClick={() =>
+                  reapplyConfirmOpen === 'apply'
+                    ? executeApplyFixedExpensesToMonth()
+                    : executeReapplyMonthRoutine()
+                }
                 className="py-2.5 rounded-xl font-extrabold bg-[#191F28] text-white hover:bg-slate-800 transition"
               >
                 O 반영하기
