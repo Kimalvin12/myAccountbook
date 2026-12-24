@@ -47,18 +47,122 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 
-// 한국 공휴일 예시
+// 한국 주요 공휴일 (2026~2028년)
 const HOLIDAYS = {
   '2026-01-01': '신정',
+  '2026-02-16': '설연휴',
+  '2026-02-17': '설날',
+  '2026-02-18': '설연휴',
   '2026-03-01': '삼일절',
+  '2026-03-02': '대체공휴일',
   '2026-05-05': '어린이날',
+  '2026-05-24': '부처님오신날',
+  '2026-05-25': '대체공휴일',
   '2026-06-06': '현충일',
   '2026-08-15': '광복절',
+  '2026-08-17': '대체공휴일',
+  '2026-09-24': '추석연휴',
+  '2026-09-25': '추석',
+  '2026-09-26': '추석연휴',
   '2026-10-03': '개천절',
   '2026-10-05': '대체공휴일',
   '2026-10-09': '한글날',
   '2026-12-25': '성탄절',
+  '2027-01-01': '신정',
+  '2027-02-06': '설연휴',
+  '2027-02-07': '설날',
+  '2027-02-08': '설연휴',
+  '2027-02-09': '대체공휴일',
+  '2027-03-01': '삼일절',
+  '2027-05-05': '어린이날',
+  '2027-05-13': '부처님오신날',
+  '2027-06-06': '현충일',
+  '2027-08-15': '광복절',
+  '2027-08-16': '대체공휴일',
+  '2027-09-14': '추석연휴',
+  '2027-09-15': '추석',
+  '2027-09-16': '추석연휴',
+  '2027-10-03': '개천절',
+  '2027-10-04': '대체공휴일',
+  '2027-10-09': '한글날',
+  '2027-10-11': '대체공휴일',
+  '2027-12-25': '성탄절',
+  '2027-12-27': '대체공휴일',
+  '2028-01-01': '신정',
+  '2028-01-26': '설연휴',
+  '2028-01-27': '설날',
+  '2028-01-28': '설연휴',
+  '2028-03-01': '삼일절',
+  '2028-05-02': '부처님오신날',
+  '2028-05-05': '어린이날',
+  '2028-06-06': '현충일',
+  '2028-08-15': '광복절',
+  '2028-10-02': '추석연휴',
+  '2028-10-03': '추석·개천절',
+  '2028-10-04': '추석연휴',
+  '2028-10-05': '대체공휴일',
+  '2028-10-09': '한글날',
+  '2028-12-25': '성탄절',
 };
+
+// 천 단위 콤마 포맷 및 숫자 파싱 공통 헬퍼
+function formatCommaNumber(val) {
+  const digits = String(val ?? '').replace(/[^\d]/g, '');
+  return digits ? Number(digits).toLocaleString('ko-KR') : '';
+}
+
+function parseCommaNumber(val) {
+  const digits = String(val ?? '').replace(/[^\d]/g, '');
+  return digits ? Number(digits) : 0;
+}
+
+// 급여일 기준 월간 주기 범위 계산 공통 헬퍼 (예: 21일 ~ 다음 달 20일)
+function getPaydayCycleRange(year, month, resetDay = 21) {
+  const fmt = (d) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+      d.getDate()
+    ).padStart(2, '0')}`;
+  const safeDay = Math.min(28, Math.max(1, Number(resetDay) || 21));
+  if (safeDay <= 1) {
+    const startDt = new Date(year, month - 1, 1);
+    const endDt = new Date(year, month, 0);
+    return {
+      startDt,
+      endDt,
+      startStr: fmt(startDt),
+      endStr: fmt(endDt),
+      label: `${startDt.getMonth() + 1}/1 ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
+      totalDays: endDt.getDate(),
+    };
+  }
+  const startDt = new Date(year, month - 1, safeDay);
+  const endDt = new Date(year, month, safeDay - 1);
+  const totalDays = Math.round((endDt.getTime() - startDt.getTime()) / 86400000) + 1;
+  return {
+    startDt,
+    endDt,
+    startStr: fmt(startDt),
+    endStr: fmt(endDt),
+    label: `${startDt.getMonth() + 1}/${startDt.getDate()} ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
+    totalDays,
+  };
+}
+
+// 순수 소비 지출 공통 기준 (대출상환 · 저축/투자 · 이체/카드대금 · 루틴 목적적립 제외)
+function isRealExpenseTx(t) {
+  if (!t || t.type !== '지출') return false;
+  if (
+    t.category === '이체/카드대금' ||
+    t.category === '저축/투자' ||
+    t.category === '대출상환'
+  ) {
+    return false;
+  }
+  if (t.fundingSource === '목적통장' && Boolean(t.isRoutineEntry)) {
+    return false;
+  }
+  return true;
+}
 
 // 카테고리별 색상 팔레트 (원형 도넛 그래프 및 범례용)
 const CATEGORY_COLORS = {
@@ -271,220 +375,13 @@ export default function App() {
     }
   };
 
-  // --- 기본 데이터 상태 (KKsweethome 실데이터와 100% 일치시켜 로딩 전/오프라인 시에도 실제 자산 표시) ---
-  const [transactions, setTransactions] = useState([
-    {
-      id: 1793800462176,
-      date: '2026-11-02',
-      type: '지출',
-      category: '쇼핑/생활',
-      amount: 22000,
-      owner: '공동',
-      memo: '주식회사놀유니버',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1793800462177,
-      date: '2026-11-03',
-      type: '지출',
-      category: '교통/차량',
-      amount: 5900,
-      owner: '공동',
-      memo: '카카오T일반택시',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1793800462178,
-      date: '2026-11-04',
-      type: '지출',
-      category: '쇼핑/생활',
-      amount: 25900,
-      owner: '공동',
-      memo: '씨제이올리브영',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1793800462179,
-      date: '2026-11-04',
-      type: '지출',
-      category: '교통/차량',
-      amount: 12600,
-      owner: '공동',
-      memo: '카카오_택시_9',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1793424697079,
-      date: '2026-10-29',
-      type: '지출',
-      category: '외식/카페',
-      amount: 41700,
-      owner: '공동',
-      memo: '리미니 연수 스퀘어원',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1793424673150,
-      date: '2026-10-31',
-      type: '지출',
-      category: '쇼핑/생활',
-      amount: 317200,
-      owner: '공동',
-      memo: '쿠첸',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1793060182320,
-      date: '2026-10-27',
-      type: '지출',
-      category: '식비',
-      amount: 3900,
-      owner: '남편',
-      memo: '메가마트 스팟마트',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1792994946756,
-      date: '2026-10-22',
-      type: '지출',
-      category: '주거/통신',
-      amount: 550000,
-      owner: '남편',
-      memo: '월세',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1792990501272,
-      date: '2026-10-25',
-      type: '지출',
-      category: '교통/차량',
-      amount: 6400,
-      owner: '아내',
-      memo: '카카오T일반택시',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1792852096983,
-      date: '2026-10-24',
-      type: '지출',
-      category: '외식/카페',
-      amount: 10500,
-      owner: '공동',
-      memo: '아이스크림',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1792852082459,
-      date: '2026-10-24',
-      type: '지출',
-      category: '외식/카페',
-      amount: 77000,
-      owner: '공동',
-      memo: '딘타이펑',
-      note: '',
-      isSpecial: false,
-    },
-    {
-      id: 1792782474750,
-      date: '2026-10-21',
-      type: '수입',
-      category: '급여',
-      amount: 4200000,
-      owner: '남편',
-      memo: '월급',
-      note: '',
-      isSpecial: false,
-    },
-  ]);
-
-  const [accounts, setAccounts] = useState([
-    {
-      id: 1,
-      owner: '남편',
-      bank: 'SC제일은행',
-      name: '남편 메인통장',
-      balance: 1000000,
-      rate: 0.1,
-    },
-    {
-      id: 2,
-      owner: '아내',
-      bank: '토스뱅크',
-      name: '아내 파킹통장',
-      balance: 6200000,
-      rate: 2.0,
-    },
-    {
-      id: 3,
-      owner: '공동',
-      bank: '카카오모임통장',
-      name: '우리부부 생활비',
-      balance: 750000,
-      rate: 0.1,
-    },
-  ]);
-
-  const [realEstates, setRealEstates] = useState([
-    {
-      id: 1792782331058,
-      owner: '남편',
-      name: '송도 아파트 전세보증금',
-      amount: 100000000,
-    },
-  ]);
-
-  const [loans, setLoans] = useState([
-    {
-      id: 1793830003166,
-      name: '토스전세자금대출',
-      amount: 320000000,
-      rate: 4.46,
-      owner: '남편',
-    },
-  ]);
-
-  const [stocks, setStocks] = useState([
-    {
-      id: 2,
-      name: 'TIGER 미국S&P500',
-      code: '360750',
-      shares: 300,
-      avgPrice: 16500,
-      currentPrice: 25075,
-      prevMonthPrice: 25310,
-      owner: '아내',
-    },
-    {
-      id: 1792781574566,
-      name: 'SK하이닉스',
-      code: '000660',
-      shares: 2,
-      avgPrice: 1436000,
-      currentPrice: 1420000,
-      prevMonthPrice: 1391000,
-      owner: '남편',
-    },
-    {
-      id: 1792782417948,
-      name: 'ACE미국배당다우존스',
-      code: '402970',
-      shares: 2280,
-      avgPrice: 12669,
-      currentPrice: 15320,
-      prevMonthPrice: 15450,
-      owner: '남편',
-    },
-  ]);
+  // --- 클라우드 실데이터 기반 상태 (초기 더미 하드코딩 제거 · Firebase 로드 완료 전 쓰기 원천 차단) ---
+  const isCloudReadyRef = React.useRef(false);
+  const [transactions, setTransactions] = useState([]);
+  const [accounts, setAccounts] = useState([]);
+  const [realEstates, setRealEstates] = useState([]);
+  const [loans, setLoans] = useState([]);
+  const [stocks, setStocks] = useState([]);
 
   const [targetAsset, setTargetAsset] = useState(1500000000);
   const [monthlyBudget, setMonthlyBudget] = useState(1000000);
@@ -513,28 +410,8 @@ export default function App() {
     isExtra: false,
   });
 
-  // 고정 루틴 마스터 데이터 (미리보기에서는 localStorage에 영구 저장, 실제 배포에서는 Firebase에 저장)
-  const [fixedExpenses, setFixedExpenses] = useState(() => [
-      { id: 1001, name: '토스전세자금대출 이자', amount: 1189333, linkedLoanId: '1793830003166', category: '주거/통신', day: 21, owner: '남편', kind: '고정지출', payType: '통장이체', accountTag: '토스(남편고정)', paymentMethod: '현금·이체' },
-      { id: 1002, name: '관리비', amount: 300000, category: '주거/통신', day: 21, owner: '남편', kind: '고정지출', payType: '카드결제', accountTag: '토스(남편고정)', paymentMethod: '남편 카드' },
-      { id: 1003, name: '남편 보험료', amount: 170000, category: '주거/통신', day: 21, owner: '남편', kind: '고정지출', payType: '카드결제', accountTag: '토스(남편고정)', paymentMethod: '남편 카드' },
-      { id: 1004, name: '차보험(월할 적립)', amount: 80000, category: '교통/차량', day: 21, owner: '남편', kind: '목적적립', payType: '통장이체', accountTag: '카카오(경조사/부모님)', paymentMethod: '현금·이체' },
-      { id: 1005, name: '남편 통신비', amount: 50000, category: '주거/통신', day: 21, owner: '남편', kind: '고정지출', payType: '카드결제', accountTag: '토스(남편고정)', paymentMethod: '남편 카드' },
-      { id: 1006, name: '남편 노조비', amount: 30000, category: '용돈/기타', day: 21, owner: '남편', kind: '고정지출', payType: '통장이체', accountTag: '토스(남편고정)', paymentMethod: '현금·이체' },
-      { id: 1007, name: '남편 개인 용돈', amount: 100000, category: '용돈/기타', day: 21, owner: '남편', kind: '고정지출', payType: '통장이체', accountTag: '토스(남편고정)', paymentMethod: '현금·이체' },
-      { id: 1008, name: '기숙사비', amount: 200000, category: '주거/통신', day: 21, owner: '아내', kind: '고정지출', payType: '통장이체', accountTag: '우리(아내고정)', paymentMethod: '현금·이체' },
-      { id: 1009, name: '아내 보험료', amount: 150000, category: '주거/통신', day: 21, owner: '아내', kind: '고정지출', payType: '카드결제', accountTag: '우리(아내고정)', paymentMethod: '아내 카드' },
-      { id: 1010, name: '아내 통신비', amount: 30000, category: '주거/통신', day: 21, owner: '아내', kind: '고정지출', payType: '카드결제', accountTag: '우리(아내고정)', paymentMethod: '아내 카드' },
-      { id: 1011, name: '아내 노조비', amount: 30000, category: '용돈/기타', day: 21, owner: '아내', kind: '고정지출', payType: '통장이체', accountTag: '우리(아내고정)', paymentMethod: '현금·이체' },
-      { id: 1012, name: '아내 개인 용돈', amount: 100000, category: '용돈/기타', day: 21, owner: '아내', kind: '고정지출', payType: '통장이체', accountTag: '우리(아내고정)', paymentMethod: '현금·이체' },
-      { id: 1013, name: '경조사 적립', amount: 300000, category: '경조사/선물', day: 21, owner: '남편', kind: '목적적립', payType: '통장이체', accountTag: '카카오(경조사/부모님)', paymentMethod: '현금·이체' },
-      { id: 1014, name: '부모님 적립', amount: 250000, category: '경조사/선물', day: 21, owner: '남편', kind: '목적적립', payType: '통장이체', accountTag: '카카오(경조사/부모님)', paymentMethod: '현금·이체' },
-      { id: 1015, name: '아내 적금 1', amount: 700000, category: '저축/투자', day: 21, owner: '아내', kind: '저축투자', payType: '통장이체', accountTag: '적금/투자', paymentMethod: '현금·이체' },
-      { id: 1016, name: '아내 적금 2', amount: 300000, category: '저축/투자', day: 21, owner: '아내', kind: '저축투자', payType: '통장이체', accountTag: '적금/투자', paymentMethod: '현금·이체' },
-      { id: 1017, name: '남편 적금', amount: 300000, category: '저축/투자', day: 21, owner: '남편', kind: '저축투자', payType: '통장이체', accountTag: '적금/투자', paymentMethod: '현금·이체' },
-      { id: 1018, name: '나스닥 (QQQ) 적립매수', amount: 500000, category: '저축/투자', day: 21, owner: '아내', kind: '저축투자', payType: '통장이체', accountTag: '적금/투자', paymentMethod: '현금·이체' },
-      { id: 1019, name: 'S&P500 (SPY) 적립매수', amount: 1000000, category: '저축/투자', day: 21, owner: '아내', kind: '저축투자', payType: '통장이체', accountTag: '적금/투자', paymentMethod: '현금·이체' },
-    ]);
+  // 고정 루틴 마스터 데이터 (Firebase에서 실시간 로드)
+  const [fixedExpenses, setFixedExpenses] = useState([]);
   const [fixedModal, setFixedModal] = useState({ open: false, item: null });
   const [reapplyConfirmOpen, setReapplyConfirmOpen] = useState(''); // '' | 'apply' | 'reapply'
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -545,10 +422,8 @@ export default function App() {
   });
   const [paycheckPlan, setPaycheckPlan] = useState(() => ({
       payday: 21,
-      wifeIncome: '300',
-      husbandIncome: '400',
-      wifeExtraTarget: 'S&P500 (SPY)',
-      husbandExtraTarget: '금 (골드)',
+      wifeIncome: '0',
+      husbandIncome: '0',
       enableRollover: true,
     }));
   const [hasUnsavedRoutine, setHasUnsavedRoutine] = useState(false);
@@ -647,10 +522,18 @@ export default function App() {
     setSheetTranslateY(0);
   };
 
-  // 평단가 물타기/불타기 계산기 상태
-  const [calcStockId, setCalcStockId] = useState(1);
-  const [addShares, setAddShares] = useState('50');
-  const [addPrice, setAddPrice] = useState('205000');
+  // 평단가 물타기/불타기 계산기 상태 (보유 종목 로드 시 첫 종목 자동 선택)
+  const [calcStockId, setCalcStockId] = useState('');
+  const [addShares, setAddShares] = useState('10');
+  const [addPrice, setAddPrice] = useState('');
+  useEffect(() => {
+    if (stocks.length > 0 && !stocks.some((s) => String(s.id) === String(calcStockId))) {
+      setCalcStockId(stocks[0].id);
+      if (!addPrice && stocks[0].currentPrice) {
+        setAddPrice(formatCommaNumber(stocks[0].currentPrice));
+      }
+    }
+  }, [stocks, calcStockId]);
 
   // 리포트 탭: 내부 서브탭(소비 결산 / 고정비·비정기 / 연말정산·자산), 순자산 툴팁, 6개월 차트 기준월 독립
   const [reportSubTab, setReportSubTab] = useState('summary'); // 'summary' | 'fixed' | 'tax'
@@ -701,8 +584,10 @@ export default function App() {
           if (Array.isArray(data.netWorthSnapshots)) {
             setNetWorthSnapshots(data.netWorthSnapshots);
           }
+          isCloudReadyRef.current = true;
           setSyncStatus(`실시간 함께 쓰는 중 · ${roomCode}`);
         } else {
+          isCloudReadyRef.current = true;
           setSyncStatus(`연동 대기중 · ${roomCode}`);
         }
       },
@@ -716,6 +601,10 @@ export default function App() {
   }, [roomCode]);
 
   const syncToCloud = async (overrides = {}) => {
+    if (!isCloudReadyRef.current) {
+      console.warn('클라우드 초기 로드 완료 전 쓰기 차단됨');
+      return;
+    }
     const payload = {};
     if (overrides.transactions !== undefined) payload.transactions = overrides.transactions;
     if (overrides.accounts !== undefined) payload.accounts = overrides.accounts;
@@ -764,7 +653,22 @@ export default function App() {
     return localStorage.getItem('userGeminiApiKey') || customApiKey || '';
   };
 
-  const callGeminiText = async (promptText, useSearch = false, imageParts = []) => {
+  // AI 응답에서 마크다운 기호(**, ### 등)가 화면에 날것으로 보이지 않도록 정리
+  const cleanAiPlainText = (raw) =>
+    String(raw || '')
+      .replace(/^#{1,6}\s*/gm, '')
+      .replace(/\*\*(.*?)\*\*/g, '$1')
+      .replace(/__(.*?)__/g, '$1')
+      .replace(/^\s*[-*]\s+/gm, '• ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+  const callGeminiText = async (
+    promptText,
+    useSearch = false,
+    imageParts = [],
+    preferStandardFlash = false
+  ) => {
     const apiKey = getGeminiApiKey();
     if (!apiKey) {
       throw new Error('VITE_GEMINI_API_KEY 미설정 (설정 탭에서 API 키를 입력하거나 Vercel 환경변수를 확인해주세요)');
@@ -783,21 +687,22 @@ export default function App() {
       );
       const data = await res.json();
       if (res.ok && data.candidates?.[0]?.content?.parts?.[0]?.text) {
-        const resolvedModel = data.modelVersion || modelName;
-        setAiModelName(resolvedModel);
-        try {
-          localStorage.setItem('lastAiModelName', resolvedModel);
-        } catch (e) {}
+        if (preferStandardFlash) {
+          const resolvedModel = data.modelVersion || modelName;
+          setAiModelName(resolvedModel);
+          try {
+            localStorage.setItem('lastAiModelName', resolvedModel);
+          } catch (e) {}
+        }
         return data.candidates[0].content.parts[0].text;
       }
       throw new Error(data.error?.message || `HTTP ${res.status}`);
     };
 
-    // 1단계: 버전 숫자를 고정하지 않고 Google 공식 영구 최신 별칭만 순차 시도
-    const primaryModels = [
-      'gemini-flash-lite-latest',
-      'gemini-flash-latest',
-    ];
+    // 1단계: 브리핑/상담은 상위 Flash 우선, 캡처·문자 추출은 빠른 Flash-Lite 우선
+    const primaryModels = preferStandardFlash
+      ? ['gemini-flash-latest', 'gemini-flash-lite-latest']
+      : ['gemini-flash-lite-latest', 'gemini-flash-latest'];
     let lastErr = null;
     for (const modelName of primaryModels) {
       try {
@@ -832,7 +737,9 @@ export default function App() {
           .sort((a, b) => {
             const aLite = /lite/i.test(a) ? 1 : 0;
             const bLite = /lite/i.test(b) ? 1 : 0;
-            if (aLite !== bLite) return bLite - aLite;
+            if (aLite !== bLite) {
+              return preferStandardFlash ? aLite - bLite : bLite - aLite;
+            }
             const diffVer = parseVer(b) - parseVer(a);
             if (diffVer !== 0) return diffVer;
             return b.localeCompare(a);
@@ -856,7 +763,7 @@ export default function App() {
   // --- 실시간 Gemini AI 분석 리포트 호출 ---
   const [aiReport, setAiReport] = useState(() => localStorage.getItem('lastAiReport') || '');
   const [aiModelName, setAiModelName] = useState(
-    () => localStorage.getItem('lastAiModelName') || 'gemini-flash-lite-latest'
+    () => localStorage.getItem('lastAiModelName') || 'gemini-flash-latest'
   );
   const [isAiLoading, setIsAiLoading] = useState(false);
   const [aiFollowUps, setAiFollowUps] = useState(() => {
@@ -1007,17 +914,20 @@ export default function App() {
     setIsAiLoading(true);
     try {
       const fullContext = buildFullFinancialContext();
-      const prompt = `당신은 우리 부부(30대 맞벌이)의 현실적인 재무 파트너입니다. 아래는 우리 집 가계부의 실시간 전체 데이터(통장·보증금·대출·주식 전 종목·부부 월급 루틴 세부 항목·이번 달 실적)입니다.
+      const prompt = `아래는 30대 맞벌이 부부의 실제 가계부·자산 데이터입니다. 이 숫자를 직접 들여다보고 지금 가장 눈에 띄는 점과 현실적으로 짚어볼 만한 내용만 담백하게 정리해 주세요.
 
 ${fullContext}
 
-[작성 원칙]
-1. 위 전체 데이터(특히 아내·남편 각각의 정기 적금·ETF 적립 구조, 대출 금리, 보유 종목별 수익률, 이번 달 실제 실적)를 빠짐없이 정확히 이해한 상태에서 분석하세요.
-2. 매번 똑같은 형식이나 뻔한 절약 훈계("식비 아끼세요", "꾸준히 모으세요")를 반복하지 말고, 지금 데이터에서 가장 중요한 재무 포인트 3~4가지를 골라 자유롭고 설득력 있게 브리핑하세요.
-3. 목표 자산 도달 페이스, 주식·ETF 수익 영향, 대출 상환과 투자의 균형 중 지금 시점에 가장 실질적인 판단과 구체적 숫자를 담아주세요.
-4. 불필요한 인사말·과장된 표현 없이 간결한 불릿(각 2줄 이내)으로 작성하세요.`;
+작성 규칙:
+- 인사말, 과장된 칭찬("훌륭합니다", "대단하시네요"), 뻔한 절약 훈계("커피값을 아끼세요", "꾸준히 모으세요"), 느낌표, 이모지, 마크다운 기호(별표 **, #, 번호 목록)를 절대 쓰지 마세요.
+- 보고서처럼 딱딱하게 항목 제목을 달아 나열하지 말고, 같은 눈높이에서 담백하게 이야기하듯 짧은 문단 3개로만 작성하세요. (문단당 2~3문장)
+- 1문단: 지금 순자산 흐름과 최근 실제 순수익 페이스에서 눈에 띄는 사실 1가지
+- 2문단: 현재 대출 금리·보유 주식 변동·현금 비중 사이에서 현실적으로 고민해 볼 지점 1가지 (구체적 숫자 근거 포함)
+- 3문단: 이번 달 소비 흐름과 남은 생활비 관점에서 바로 참고할 점 1가지
+- 이미 데이터에 있는 숫자를 단순 복붙해 나열하지 말고, 숫자가 의미하는 실질적인 판단만 짧게 적어주세요.`;
 
-      const text = await callGeminiText(prompt, false);
+      const rawText = await callGeminiText(prompt, false, [], true);
+      const text = cleanAiPlainText(rawText);
       setAiReport(text);
       setAiFollowUps([]);
       localStorage.setItem('lastAiReport', text);
@@ -1055,25 +965,26 @@ ${fullContext}
               .join('\n\n')
           : '(없음)';
 
-      const followUpPrompt = `당신은 우리 부부(30대 맞벌이)의 현실적인 재무 파트너입니다. 아래 우리 집 가계부의 실시간 전체 데이터와 직전 브리핑·대화 맥락을 모두 참고해 사용자의 질문에 정확하고 논리적으로 답해 주세요.
+      const followUpPrompt = `아래 우리 집 가계부 실제 데이터와 직전 메모·대화 맥락을 바탕으로 사용자의 질문에 담백하고 솔직하게 답해 주세요.
 
 ${fullContext}
 
-[직전 AI 메인 브리핑]
+[직전 요약]
 ${aiReport}
 
-[이전 추가 질답]
+[이전 질답]
 ${historyBlock}
 
-[사용자의 새 질문]
+[질문]
 ${question}
 
-[답변 규칙]
-1. 위 전체 데이터에 적힌 실제 항목(아내·남편 월급 배분, 적금·ETF, 통장, 대출, 주식 종목 등)을 직접 근거로 들어 답하세요.
-2. 사용자의 반문이나 가정이 타당하면 인정하고, 세금·변동성·확정 금리·현금흐름 관점에서 현실적인 장단점을 숫자로 비교해 주세요.
-3. 불필요한 인사말 없이 3~5줄 이내로 핵심만 명쾌하게 답해 주세요.`;
+답변 규칙:
+- 인사말, 과장된 칭찬, 느낌표, 이모지, 마크다운 기호(**, ###)를 쓰지 마세요.
+- 실제 통장·대출 금리·주식 평가액·소비 숫자를 직접 근거로 들어 현실적인 장단점을 비교해 주세요.
+- 핵심만 3~5문장으로 자연스러운 구어체로 답해 주세요.`;
 
-      const answer = await callGeminiText(followUpPrompt, false);
+      const rawAnswer = await callGeminiText(followUpPrompt, false, [], true);
+      const answer = cleanAiPlainText(rawAnswer);
       const nextList = [...aiFollowUps, { id: Date.now(), q: question, a: answer }];
       setAiFollowUps(nextList);
       setAiFollowUpInput('');
@@ -1216,10 +1127,14 @@ ${question}
 
       // 1순위: 자체 Vercel 서버 API (/api/stock)로 0.2초 만에 전 종목 실시간 조회 (로컬 프리뷰는 배포 서버 직결!)
       try {
-        const stockApiUrl =
-          typeof window !== 'undefined' && window.location?.protocol === 'file:'
-            ? 'https://my-accountbook-chi.vercel.app/api/stock'
-            : '/api/stock';
+        const isLocalEnv =
+          typeof window !== 'undefined' &&
+          (window.location?.protocol === 'file:' ||
+            window.location?.hostname === 'localhost' ||
+            window.location?.hostname === '127.0.0.1');
+        const stockApiUrl = isLocalEnv
+          ? 'https://my-accountbook-chi.vercel.app/api/stock'
+          : '/api/stock';
         const res = await fetch(stockApiUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1584,7 +1499,7 @@ ${question}
             ? first.category
             : classifyKoreanMerchant(first.memo || ''),
           amount: first.amount
-            ? String(Number(String(first.amount).replace(/,/g, '')))
+            ? formatCommaNumber(first.amount)
             : prev.amount,
           memo: first.memo || prev.memo,
           note: first.note || prev.note || '',
@@ -1702,7 +1617,7 @@ ${smsText.trim()}
         date: finalData.date || prev.date,
         type: '지출',
         category: finalData.category || '식비',
-        amount: finalData.amount ? String(finalData.amount) : prev.amount,
+        amount: finalData.amount ? formatCommaNumber(finalData.amount) : prev.amount,
         memo: finalData.memo || prev.memo,
       }));
     } finally {
@@ -1840,6 +1755,7 @@ ${bulkSmsText.trim()}
       amount: Number(item.amount),
       owner: bulkOwner || item.owner || '공동',
       paymentMethod: bulkPaymentMethod || item.paymentMethod || '',
+      fundingSource: item.type === '수입' ? '' : '생활비',
       memo: item.memo,
       note: item.note || '',
       isSpecial: false,
@@ -1898,7 +1814,7 @@ ${bulkSmsText.trim()}
         if (activeTagObj.type === 'category' && t.category !== activeTagObj.value) {
           return false;
         }
-        if (activeTagObj.type === 'minAmount' && (t.type !== '지출' || t.amount < activeTagObj.value)) {
+        if (activeTagObj.type === 'minAmount' && (!isRealExpenseTx(t) || t.amount < activeTagObj.value)) {
           return false;
         }
       }
@@ -1931,7 +1847,7 @@ ${bulkSmsText.trim()}
   }, [isSearching, searchScope, monthlyTxs, transactions, ownerFilter, searchQuery, searchQuickTag, searchSort]);
 
   const searchSummary = useMemo(() => {
-    const expList = filteredSearchTxs.filter((t) => t.type === '지출');
+    const expList = filteredSearchTxs.filter(isRealExpenseTx);
     const incList = filteredSearchTxs.filter((t) => t.type === '수입');
     const totalExp = expList.reduce((acc, t) => acc + t.amount, 0);
     const totalInc = incList.reduce((acc, t) => acc + t.amount, 0);
@@ -1945,54 +1861,15 @@ ${bulkSmsText.trim()}
     };
   }, [filteredSearchTxs]);
 
-  // --- 순수 소비 지출 공통 기준 (대출상환 · 저축/투자 · 이체/카드대금 · 루틴 목적적립 제외) ---
-  const isRealExpenseTx = (t) => {
-    if (!t || t.type !== '지출') return false;
-    if (
-      t.category === '이체/카드대금' ||
-      t.category === '저축/투자' ||
-      t.category === '대출상환'
-    ) {
-      return false;
-    }
-    if (t.fundingSource === '목적통장' && Boolean(t.isRoutineEntry)) {
-      return false;
-    }
-    return true;
-  };
-
   // --- 캘린더 및 급여일 기준 주기(21일 ~ 다음 달 20일) 계산 ---
   const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
   const firstDayOfWeek =
     (new Date(currentYear, currentMonth - 1, 1).getDay() + 6) % 7; // 월요일=0 기준
 
-  const paydayCycleInfo = useMemo(() => {
-    const fmt = (d) =>
-      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-        d.getDate()
-      ).padStart(2, '0')}`;
-    const safeDay = Math.min(28, Math.max(1, Number(paycheckPlan.payday) || 21));
-    if (safeDay <= 1) {
-      const startDt = new Date(currentYear, currentMonth - 1, 1);
-      const endDt = new Date(currentYear, currentMonth, 0);
-      return {
-        startStr: fmt(startDt),
-        endStr: fmt(endDt),
-        label: `${startDt.getMonth() + 1}/1 ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
-        totalDays: endDt.getDate(),
-      };
-    }
-    const startDt = new Date(currentYear, currentMonth - 1, safeDay);
-    const endDt = new Date(currentYear, currentMonth, safeDay - 1);
-    const totalDays =
-      Math.round((endDt.getTime() - startDt.getTime()) / 86400000) + 1;
-    return {
-      startStr: fmt(startDt),
-      endStr: fmt(endDt),
-      label: `${startDt.getMonth() + 1}/${startDt.getDate()} ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
-      totalDays,
-    };
-  }, [currentYear, currentMonth, paycheckPlan.payday]);
+  const paydayCycleInfo = useMemo(
+    () => getPaydayCycleRange(currentYear, currentMonth, paycheckPlan.payday || 21),
+    [currentYear, currentMonth, paycheckPlan.payday]
+  );
 
   const cyclePeriodTxs = useMemo(() => {
     return transactions.filter((t) => {
@@ -2047,11 +1924,6 @@ ${bulkSmsText.trim()}
     reportIncome > 0
       ? Math.max(0, ((reportIncome - reportExpense) / reportIncome) * 100)
       : 0;
-  const remainingBudget = monthlyBudget - reportExpense;
-  const budgetProgress = Math.min(
-    100,
-    Math.round((reportExpense / monthlyBudget) * 100)
-  );
 
   // --- 추천 1) 실제 전월 대비 증감률 계산 & 최근 6개월 월별 소비 추이 데이터 (기준월 독립으로 앞뒤 자유 이동) ---
   const sixMonthTrend = useMemo(() => {
@@ -2322,42 +2194,14 @@ ${bulkSmsText.trim()}
       (t.type === '저축/투자' || t.type === '대출상환') &&
       Boolean(t.useLivingBudget);
 
-    const fmtDate = (d) =>
-      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-        d.getDate()
-      ).padStart(2, '0')}`;
-
-    const getCycleRange = (year, month, resetDay) => {
-      const safeDay = Math.min(28, Math.max(1, Number(resetDay) || 21));
-      if (safeDay <= 1) {
-        const startDt = new Date(year, month - 1, 1);
-        const endDt = new Date(year, month, 0);
-        return {
-          startDt,
-          endDt,
-          startStr: fmtDate(startDt),
-          endStr: fmtDate(endDt),
-          label: `${startDt.getMonth() + 1}/1 ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
-          totalDays: endDt.getDate(),
-        };
-      }
-      const startDt = new Date(year, month - 1, safeDay);
-      const endDt = new Date(year, month, safeDay - 1);
-      const totalDays = Math.round((endDt.getTime() - startDt.getTime()) / 86400000) + 1;
-      return {
-        startDt,
-        endDt,
-        startStr: fmtDate(startDt),
-        endStr: fmtDate(endDt),
-        label: `${startDt.getMonth() + 1}/${startDt.getDate()} ~ ${endDt.getMonth() + 1}/${endDt.getDate()}`,
-        totalDays,
-      };
-    };
-
     const resetDay = Number(paycheckPlan.payday) || 21;
-    const curRange = getCycleRange(currentYear, currentMonth, resetDay);
+    const curRange = getPaydayCycleRange(currentYear, currentMonth, resetDay);
     const prevBase = new Date(currentYear, currentMonth - 2, 1);
-    const prevRange = getCycleRange(prevBase.getFullYear(), prevBase.getMonth() + 1, resetDay);
+    const prevRange = getPaydayCycleRange(
+      prevBase.getFullYear(),
+      prevBase.getMonth() + 1,
+      resetDay
+    );
 
     // 1) 직전 주기 순수 생활비 잔액 이월 계산 (직전 주기 기록이 1건 이상 있을 때만 이월)
     let prevMonthRollover = 0;
@@ -2521,10 +2365,7 @@ ${bulkSmsText.trim()}
   const taxSimInfo = useMemo(() => {
     const yearPrefix = `${currentYear}-`;
     const yearExpenses = transactions.filter(
-      (t) =>
-        t.date.startsWith(yearPrefix) &&
-        t.type === '지출' &&
-        t.category !== '이체/카드대금'
+      (t) => t.date.startsWith(yearPrefix) && isRealExpenseTx(t)
     );
     let husbandCard = 0;
     let wifeCard = 0;
@@ -2932,7 +2773,7 @@ ${bulkSmsText.trim()}
         ? '우리(아내고정)'
         : '토스(남편고정)';
     const accountTag = autoAccountTag;
-    let rawAmount = Number(form.get('amount') || 0);
+    let rawAmount = parseCommaNumber(form.get('amount'));
     if (linkedLoanId) {
       const ln = loans.find((l) => String(l.id) === linkedLoanId);
       if (ln) rawAmount = Math.round((ln.amount * (ln.rate / 100)) / 12);
@@ -2995,19 +2836,8 @@ ${bulkSmsText.trim()}
     setReapplyConfirmOpen('apply');
   };
 
-  const executeApplyFixedExpensesToMonth = () => {
-    setReapplyConfirmOpen('');
-    if (fixedExpenses.length === 0 && paycheckSummary.totalIncome === 0) {
-      setApplyBannerMsg(
-        '먼저 [설정] 탭에서 월급과 고정 항목을 등록한 뒤 [고정 루틴 저장하기]를 눌러주세요.'
-      );
-      return;
-    }
-    const existingKeys = new Set(
-      transactions
-        .filter((t) => String(t.date || '').startsWith(monthPrefix))
-        .map((t) => `${t.type}|${t.owner}|${t.memo}`)
-    );
+  // 월급·고정 루틴 거래 생성 공통 헬퍼 (일괄 반영 / 재반영 공용)
+  const buildMonthRoutineEntries = (existingKeys = null) => {
     const now = Date.now();
     const toAdd = [];
     const paydayObj = getActualPayday(
@@ -3016,8 +2846,10 @@ ${bulkSmsText.trim()}
       paycheckPlan.payday || 21
     );
 
-    // 1) 매달 급여일(주말 시 직전 금요일) 아내·남편 월급 자동 등록
-    if (paycheckSummary.wifeWon > 0 && !existingKeys.has('수입|아내|아내 월급')) {
+    if (
+      paycheckSummary.wifeWon > 0 &&
+      (!existingKeys || !existingKeys.has('수입|아내|아내 월급'))
+    ) {
       toAdd.push({
         id: now + 1,
         date: paydayObj.dateStr,
@@ -3033,7 +2865,10 @@ ${bulkSmsText.trim()}
         isRoutineEntry: true,
       });
     }
-    if (paycheckSummary.husbandWon > 0 && !existingKeys.has('수입|남편|남편 월급')) {
+    if (
+      paycheckSummary.husbandWon > 0 &&
+      (!existingKeys || !existingKeys.has('수입|남편|남편 월급'))
+    ) {
       toAdd.push({
         id: now + 2,
         date: paydayObj.dateStr,
@@ -3050,12 +2885,11 @@ ${bulkSmsText.trim()}
       });
     }
 
-    // 2) 고정지출 · 목적적립 · 저축투자 일괄 반영 (전 항목 급여일 기준 자동 보정)
     fixedExpenses.forEach((fx, idx) => {
       const kind = fx.kind || '고정지출';
       const txType = kind === '저축투자' ? '저축/투자' : '지출';
       const key = `${txType}|${fx.owner || '공동'}|${fx.name}`;
-      if (existingKeys.has(key)) return;
+      if (existingKeys && existingKeys.has(key)) return;
       const effAmount = getEffectiveFixedAmount(fx);
       const usePayday = Number(fx.day) === Number(paycheckPlan.payday || 21);
       const safeDay = usePayday
@@ -3096,14 +2930,31 @@ ${bulkSmsText.trim()}
       });
     });
 
+    return { toAdd, paydayObj };
+  };
+
+  const executeApplyFixedExpensesToMonth = () => {
+    setReapplyConfirmOpen('');
+    if (fixedExpenses.length === 0 && paycheckSummary.totalIncome === 0) {
+      setApplyBannerMsg(
+        '먼저 [설정] 탭에서 월급과 고정 항목을 등록한 뒤 [고정 루틴 저장하기]를 눌러주세요.'
+      );
+      return;
+    }
+    const existingKeys = new Set(
+      transactions
+        .filter((t) => String(t.date || '').startsWith(monthPrefix))
+        .map((t) => `${t.type}|${t.owner}|${t.memo}`)
+    );
+    const { toAdd, paydayObj } = buildMonthRoutineEntries(existingKeys);
+
     if (toAdd.length === 0) {
       setApplyBannerMsg(
-        `${currentMonth}월 달력에 이미 월급과 고정루틴이 모두 반영되어 있습니다.`
+        `${currentMonth}월 가계부에 이미 월급과 고정루틴이 모두 반영되어 있습니다.`
       );
       return;
     }
 
-    // 입금 통장이 지정된 적립금·저축 항목은 해당 통장 잔액에 자동 합산
     const accDeltaMap = {};
     toAdd.forEach((t) => {
       if (t.accountBalanceApplied && t.targetAccountId && t.amount > 0) {
@@ -3130,8 +2981,8 @@ ${bulkSmsText.trim()}
     const totalAccAdded = Object.values(accDeltaMap).reduce((a, b) => a + b, 0);
     setApplyBannerMsg(
       totalAccAdded > 0
-        ? `${currentMonth}월 달력(${paydayObj.label} 급여일)에 총 ${toAdd.length}건 반영 및 연결 통장 +${totalAccAdded.toLocaleString()}원 합산 완료!`
-        : `${currentMonth}월 달력(${paydayObj.label} 급여일)에 총 ${toAdd.length}건이 반영되었습니다!`
+        ? `${currentMonth}월 가계부(${paydayObj.label} 급여일)에 총 ${toAdd.length}건 반영 및 연결 통장 +${totalAccAdded.toLocaleString()}원 합산 완료!`
+        : `${currentMonth}월 가계부(${paydayObj.label} 급여일)에 총 ${toAdd.length}건이 반영되었습니다!`
     );
   };
 
@@ -3223,88 +3074,7 @@ ${bulkSmsText.trim()}
     );
     const removedTxs = transactions.filter((t) => targetIds.has(t.id));
     const cleaned = transactions.filter((t) => !targetIds.has(t.id));
-    const now = Date.now();
-    const toAdd = [];
-    const paydayObj = getActualPayday(
-      currentYear,
-      currentMonth,
-      paycheckPlan.payday || 21
-    );
-
-    if (paycheckSummary.wifeWon > 0) {
-      toAdd.push({
-        id: now + 1,
-        date: paydayObj.dateStr,
-        type: '수입',
-        category: '급여',
-        amount: paycheckSummary.wifeWon,
-        owner: '아내',
-        memo: '아내 월급',
-        note: paydayObj.adjusted ? '주말 보정(직전 금요일)' : '고정 월급',
-        isSpecial: false,
-        isFixed: false,
-        isExtra: false,
-        isRoutineEntry: true,
-      });
-    }
-    if (paycheckSummary.husbandWon > 0) {
-      toAdd.push({
-        id: now + 2,
-        date: paydayObj.dateStr,
-        type: '수입',
-        category: '급여',
-        amount: paycheckSummary.husbandWon,
-        owner: '남편',
-        memo: '남편 월급',
-        note: paydayObj.adjusted ? '주말 보정(직전 금요일)' : '고정 월급',
-        isSpecial: false,
-        isFixed: false,
-        isExtra: false,
-        isRoutineEntry: true,
-      });
-    }
-    fixedExpenses.forEach((fx, idx) => {
-      const kind = fx.kind || '고정지출';
-      const txType = kind === '저축투자' ? '저축/투자' : '지출';
-      const effAmount = getEffectiveFixedAmount(fx);
-      const usePayday = Number(fx.day) === Number(paycheckPlan.payday || 21);
-      const safeDay = usePayday
-        ? paydayObj.day
-        : Math.min(fx.day || paydayObj.day, daysInMonth);
-      const dateStr = `${currentYear}-${String(currentMonth).padStart(
-        2,
-        '0'
-      )}-${String(safeDay).padStart(2, '0')}`;
-      const targetAcc = fx.targetAccountId
-        ? accounts.find((a) => String(a.id) === String(fx.targetAccountId))
-        : null;
-      const targetAccLabel = targetAcc
-        ? `${targetAcc.bank ? targetAcc.bank + ' ' : ''}${targetAcc.name}`.trim()
-        : fx.targetAccountName || '';
-      const baseNote = fx.linkedLoanId
-        ? `대출 금리 자동연동 · ${fx.accountTag || '고정'}`
-        : `${fx.accountTag || '고정'} · ${fx.payType || '통장이체'}`;
-      toAdd.push({
-        id: now + 10 + idx,
-        date: dateStr,
-        type: txType,
-        category:
-          kind === '저축투자' ? '저축/투자' : fx.category || '주거/통신',
-        amount: effAmount,
-        owner: fx.owner || '공동',
-        paymentMethod: fx.paymentMethod || '',
-        fundingSource: kind === '목적적립' ? '목적통장' : '고정지출',
-        fixedAccount: fx.accountTag || '',
-        targetAccountId: targetAcc ? String(targetAcc.id) : '',
-        targetAccountName: targetAccLabel,
-        accountBalanceApplied: Boolean(targetAcc && effAmount > 0),
-        memo: fx.name,
-        note: targetAccLabel ? `${baseNote} · → ${targetAccLabel}` : baseNote,
-        isSpecial: false,
-        isFixed: kind === '고정지출',
-        isRoutineEntry: true,
-      });
-    });
+    const { toAdd } = buildMonthRoutineEntries(null);
 
     // 기존 반영분 차감 후 새 반영분 합산 (중복 합산 원천 방지)
     const accDeltaMap = {};
@@ -3386,7 +3156,7 @@ ${bulkSmsText.trim()}
       linkedReId: realEstates[0] ? String(realEstates[0].id) : '',
       linkedAccountId: '',
       useLivingBudget: true,
-      memo: '남은 생활비 → SPY 추가매수',
+      memo: '남은 생활비 투자·상환 전환',
       note: '생활비 잔액 투자 전환',
       isSpecial: false,
       isFixed: false,
@@ -3696,7 +3466,7 @@ ${bulkSmsText.trim()}
       const curP = matched.currentPrice || matched.avgPrice || 1;
       const estShares = Math.max(1, Math.floor(tx.amount / curP));
       setCalcStockId(matched.id);
-      setAddPrice(String(curP));
+      setAddPrice(formatCommaNumber(curP));
       setAddShares(String(estShares));
       setPendingAssetTxId(tx.id);
       setReflectModal({ open: false, tx: null, mode: 'stock', targetId: '' });
@@ -3770,7 +3540,7 @@ ${bulkSmsText.trim()}
       owner: form.get('owner'),
       bank: form.get('bank'),
       name: form.get('name'),
-      balance: Number(form.get('balance')),
+      balance: parseCommaNumber(form.get('balance')),
       rate: Number(form.get('rate') || 0),
     };
     const updated = isEditingExisting
@@ -3806,7 +3576,7 @@ ${bulkSmsText.trim()}
       id: loanModal.item?.id || Date.now(),
       owner: form.get('owner'),
       name: form.get('name'),
-      amount: Number(form.get('amount')),
+      amount: parseCommaNumber(form.get('amount')),
       rate: Number(form.get('rate') || 0),
     };
     const updated = loanModal.item
@@ -3833,7 +3603,7 @@ ${bulkSmsText.trim()}
       id: reModal.item?.id || Date.now(),
       owner: form.get('owner'),
       name: form.get('name'),
-      amount: Number(form.get('amount')),
+      amount: parseCommaNumber(form.get('amount')),
     };
     const updated = reModal.item
       ? realEstates.map((r) => (r.id === item.id ? item : r))
@@ -3876,8 +3646,8 @@ ${bulkSmsText.trim()}
       name: nameStr,
       code: autoCode,
       shares: Number(form.get('shares')),
-      avgPrice: Number(form.get('avgPrice')),
-      currentPrice: Number(form.get('currentPrice')),
+      avgPrice: parseCommaNumber(form.get('avgPrice')),
+      currentPrice: parseCommaNumber(form.get('currentPrice')),
     };
     const updated = isEditingExisting
       ? stocks.map((s) => (s.id === item.id ? item : s))
@@ -3910,7 +3680,7 @@ ${bulkSmsText.trim()}
   const targetCalcStock =
     stocks.find((s) => s.id === Number(calcStockId)) || stocks[0];
   const parsedAddShares = Number(addShares || 0);
-  const parsedAddPrice = Number(addPrice || 0);
+  const parsedAddPrice = parseCommaNumber(addPrice);
   const newTotalShares = targetCalcStock
     ? targetCalcStock.shares + parsedAddShares
     : 0;
@@ -6541,11 +6311,12 @@ ${bulkSmsText.trim()}
                       className="bg-white rounded-lg px-2 py-1.5 font-bold border border-gray-200"
                     />
                     <input
-                      type="number"
-                      value={addPrice}
-                      onChange={(e) => setAddPrice(e.target.value)}
+                      type="text"
+                      inputMode="numeric"
+                      value={formatCommaNumber(addPrice)}
+                      onChange={(e) => setAddPrice(formatCommaNumber(e.target.value))}
                       placeholder="매수 단가"
-                      className="bg-white rounded-lg px-2 py-1.5 font-bold border border-gray-200"
+                      className="bg-white rounded-lg px-2 py-1.5 font-bold border border-gray-200 text-right"
                     />
                   </div>
                   {targetCalcStock && (
@@ -6619,10 +6390,11 @@ ${bulkSmsText.trim()}
                     목표 순자산 (원)
                   </span>
                   <input
-                    type="number"
-                    value={targetAsset}
+                    type="text"
+                    inputMode="numeric"
+                    value={targetAsset ? Number(targetAsset).toLocaleString('ko-KR') : ''}
                     onChange={(e) => {
-                      const v = Number(e.target.value);
+                      const v = parseCommaNumber(e.target.value);
                       setTargetAsset(v);
                       syncToCloud({ targetAsset: v });
                     }}
@@ -6634,10 +6406,11 @@ ${bulkSmsText.trim()}
                     월 생활비 목표 예산 (원)
                   </span>
                   <input
-                    type="number"
-                    value={monthlyBudget}
+                    type="text"
+                    inputMode="numeric"
+                    value={monthlyBudget ? Number(monthlyBudget).toLocaleString('ko-KR') : ''}
                     onChange={(e) => {
-                      const v = Number(e.target.value);
+                      const v = parseCommaNumber(e.target.value);
                       setMonthlyBudget(v);
                       syncToCloud({ monthlyBudget: v });
                     }}
@@ -7590,13 +7363,14 @@ ${bulkSmsText.trim()}
                         className="text-xs text-slate-800 bg-white border border-slate-200 rounded-lg px-2 py-1 font-bold"
                       />
                       <input
-                        type="number"
-                        value={item.amount}
+                        type="text"
+                        inputMode="numeric"
+                        value={item.amount ? Number(item.amount).toLocaleString('ko-KR') : ''}
                         onChange={(e) => {
                           const next = [...parsedBulkItems];
                           next[idx] = {
                             ...next[idx],
-                            amount: Number(e.target.value),
+                            amount: parseCommaNumber(e.target.value),
                           };
                           setParsedBulkItems(next);
                         }}
@@ -7672,8 +7446,16 @@ ${bulkSmsText.trim()}
             />
             <input
               name="balance"
-              type="number"
-              defaultValue={accountModal.item?.balance || ''}
+              type="text"
+              inputMode="numeric"
+              defaultValue={
+                accountModal.item?.balance
+                  ? Number(accountModal.item.balance).toLocaleString('ko-KR')
+                  : ''
+              }
+              onInput={(e) => {
+                e.target.value = formatCommaNumber(e.target.value);
+              }}
               placeholder="현재 잔액 (원)"
               className="border rounded-xl px-3 py-2 font-bold"
               required
@@ -7732,8 +7514,16 @@ ${bulkSmsText.trim()}
             />
             <input
               name="amount"
-              type="number"
-              defaultValue={loanModal.item?.amount || ''}
+              type="text"
+              inputMode="numeric"
+              defaultValue={
+                loanModal.item?.amount
+                  ? Number(loanModal.item.amount).toLocaleString('ko-KR')
+                  : ''
+              }
+              onInput={(e) => {
+                e.target.value = formatCommaNumber(e.target.value);
+              }}
               placeholder="대출 잔액 (원)"
               className="border rounded-xl px-3 py-2 font-bold"
               required
@@ -7793,8 +7583,16 @@ ${bulkSmsText.trim()}
             />
             <input
               name="amount"
-              type="number"
-              defaultValue={reModal.item?.amount || ''}
+              type="text"
+              inputMode="numeric"
+              defaultValue={
+                reModal.item?.amount
+                  ? Number(reModal.item.amount).toLocaleString('ko-KR')
+                  : ''
+              }
+              onInput={(e) => {
+                e.target.value = formatCommaNumber(e.target.value);
+              }}
               placeholder="금액 (원)"
               className="border rounded-xl px-3 py-2 font-bold"
               required
@@ -7863,16 +7661,32 @@ ${bulkSmsText.trim()}
             />
             <input
               name="avgPrice"
-              type="number"
-              defaultValue={stockModal.item?.avgPrice || ''}
+              type="text"
+              inputMode="numeric"
+              defaultValue={
+                stockModal.item?.avgPrice
+                  ? Number(stockModal.item.avgPrice).toLocaleString('ko-KR')
+                  : ''
+              }
+              onInput={(e) => {
+                e.target.value = formatCommaNumber(e.target.value);
+              }}
               placeholder="매수 평단가 (원)"
               className="border rounded-xl px-3 py-2 font-bold"
               required
             />
             <input
               name="currentPrice"
-              type="number"
-              defaultValue={stockModal.item?.currentPrice || ''}
+              type="text"
+              inputMode="numeric"
+              defaultValue={
+                stockModal.item?.currentPrice
+                  ? Number(stockModal.item.currentPrice).toLocaleString('ko-KR')
+                  : ''
+              }
+              onInput={(e) => {
+                e.target.value = formatCommaNumber(e.target.value);
+              }}
               placeholder="현재가 (원, 저장 후 실시간 시세연동 가능)"
               className="border rounded-xl px-3 py-2 font-bold"
               required
@@ -7906,12 +7720,13 @@ ${bulkSmsText.trim()}
               >
                 <span className="font-bold text-gray-800">{st.name}</span>
                 <input
-                  type="number"
-                  value={st.currentPrice}
+                  type="text"
+                  inputMode="numeric"
+                  value={st.currentPrice ? Number(st.currentPrice).toLocaleString('ko-KR') : ''}
                   onChange={(e) => {
                     const updated = stocks.map((s) =>
                       s.id === st.id
-                        ? { ...s, currentPrice: Number(e.target.value) }
+                        ? { ...s, currentPrice: parseCommaNumber(e.target.value) }
                         : s
                     );
                     setStocks(updated);
@@ -8124,8 +7939,16 @@ ${bulkSmsText.trim()}
             />
             <input
               name="amount"
-              type="number"
-              defaultValue={fixedModal.item?.amount || ''}
+              type="text"
+              inputMode="numeric"
+              defaultValue={
+                fixedModal.item?.amount
+                  ? Number(fixedModal.item.amount).toLocaleString('ko-KR')
+                  : ''
+              }
+              onInput={(e) => {
+                e.target.value = formatCommaNumber(e.target.value);
+              }}
               placeholder="매월 금액 (원 · 대출 연동 시 자동 계산)"
               className="border border-slate-200 rounded-xl px-3 py-2 font-bold outline-none focus:border-emerald-500"
             />
