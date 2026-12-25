@@ -468,6 +468,7 @@ export default function App() {
   });
   const [applyBannerMsg, setApplyBannerMsg] = useState('');
   const [isFixedAccordionOpen, setIsFixedAccordionOpen] = useState(false); // 디폴트 접힘!
+  const [isSettingsRoutineOpen, setIsSettingsRoutineOpen] = useState(false); // 설정 탭 고정 루틴 접기/펼치기
   const stockCalcRef = React.useRef(null);
 
   // 급여일 주말 자동 보정 헬퍼 (토요일 -> 금요일 -1일, 일요일 -> 금요일 -2일)
@@ -893,14 +894,14 @@ export default function App() {
             .join(', ')
         : '기록 없음';
 
-    const monthLoanRepay = monthlyTxs
+    const monthLoanRepay = cyclePeriodTxs
       .filter((t) => t.type === '대출상환')
       .reduce((a, b) => a + b.amount, 0);
-    const monthSaveInvest = monthlyTxs
+    const monthSaveInvest = cyclePeriodTxs
       .filter((t) => t.type === '저축/투자')
       .reduce((a, b) => a + b.amount, 0);
 
-    return `[기준 시점: ${currentYear}년 ${currentMonth}월]
+    return `[기준 시점: ${currentYear}년 ${currentMonth}월 (${paydayCycleInfo.label} 주기)]
 1. 목표 및 순자산 요약
   - 목표 자산: ${targetAsset.toLocaleString()}원 / 현재 순자산: ${netWorth.toLocaleString()}원 (달성률 ${achievedPct}%, 남은 금액 ${remainingToTarget.toLocaleString()}원)
   - 자산 구성: 현금·예적금 ${totalCash.toLocaleString()}원 + 부동산·보증금 ${totalRealEstate.toLocaleString()}원 + 주식·ETF ${totalStockEval.toLocaleString()}원 - 대출 ${totalLoanAmt.toLocaleString()}원
@@ -1416,6 +1417,63 @@ ${question}
     });
   };
 
+  // 캡처·문자 일괄 입력 중복 감지 헬퍼 (기존 저장 내역 및 동일 배치 내 겹침 자동 판별)
+  const annotateBulkDuplicates = (rawItems) => {
+    const normMemo = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/[\s()[\]㈜·.\-_]/g, '')
+        .replace(/주식회사/g, '');
+    const isMemoSimilar = (a, b) => {
+      const na = normMemo(a);
+      const nb = normMemo(b);
+      if (!na || !nb) return true;
+      return na === nb || na.includes(nb) || nb.includes(na);
+    };
+    const seenInBatch = [];
+    return rawItems
+      .filter((i) => Number(i.amount) > 0)
+      .map((item) => {
+        const itemType = item.type || '지출';
+        const itemDate = String(item.date || '');
+        const itemAmt = Number(item.amount || 0);
+        const existingMatch = transactions.find(
+          (t) =>
+            String(t.date || '') === itemDate &&
+            Number(t.amount || 0) === itemAmt &&
+            (t.type || '지출') === itemType &&
+            isMemoSimilar(t.memo, item.memo)
+        );
+        const batchMatch = !existingMatch
+          ? seenInBatch.find(
+              (prev) =>
+                prev.date === itemDate &&
+                prev.amount === itemAmt &&
+                prev.type === itemType &&
+                isMemoSimilar(prev.memo, item.memo)
+            )
+          : null;
+        seenInBatch.push({
+          date: itemDate,
+          amount: itemAmt,
+          type: itemType,
+          memo: item.memo || '',
+        });
+        const isDuplicate = Boolean(existingMatch || batchMatch);
+        const duplicateHint = existingMatch
+          ? `기존 내역 중복 (${existingMatch.memo || existingMatch.category})`
+          : batchMatch
+          ? '올린 캡처/문자 내 중복'
+          : '';
+        return {
+          ...item,
+          isDuplicate,
+          duplicateHint,
+          selected: !isDuplicate,
+        };
+      });
+  };
+
   // 이미지 파일을 Base64 inline_data로 변환하는 헬퍼
   const fileToGenerativePart = (file) =>
     new Promise((resolve, reject) => {
@@ -1509,7 +1567,7 @@ ${question}
         setBulkImages([part]);
         setBulkSmsText('');
         setBulkOwner(ownerFilter === '전체' ? '공동' : ownerFilter);
-        setParsedBulkItems(formattedItems.filter((i) => Number(i.amount) > 0));
+        setParsedBulkItems(annotateBulkDuplicates(formattedItems));
         setIsBulkSmsModalOpen(true);
       } else if (items.length === 1) {
         // 1건인 경우 기존 단건 폼에 바로 채움
@@ -1582,10 +1640,12 @@ ${question}
         setBulkOwner(ownerFilter === '전체' ? '공동' : ownerFilter);
         setBulkPaymentMethod(txForm.paymentMethod || '');
         setParsedBulkItems(
-          allParsed.map((it) => ({
-            ...it,
-            isSpecial: false,
-          }))
+          annotateBulkDuplicates(
+            allParsed.map((it) => ({
+              ...it,
+              isSpecial: false,
+            }))
+          )
         );
         setIsBulkSmsModalOpen(true);
         return;
@@ -1764,16 +1824,22 @@ ${bulkSmsText.trim()}
         combinedItems.push(...textItems);
       }
 
-      setParsedBulkItems(combinedItems.filter((i) => Number(i.amount) > 0));
+      setParsedBulkItems(annotateBulkDuplicates(combinedItems));
     } finally {
       setIsBulkSmsLoading(false);
     }
   };
 
   const handleSaveBulkSmsItems = () => {
-    if (parsedBulkItems.length === 0) return;
+    const selectedList = parsedBulkItems.filter(
+      (item) => item.selected !== false && Number(item.amount) > 0
+    );
+    if (selectedList.length === 0) {
+      alert('저장할 항목을 1건 이상 체크해 주세요.');
+      return;
+    }
     const now = Date.now();
-    const newTxs = parsedBulkItems.map((item, idx) => ({
+    const newTxs = selectedList.map((item, idx) => ({
       id: now + idx,
       date: item.date,
       type: item.type || '지출',
@@ -1794,7 +1860,12 @@ ${bulkSmsText.trim()}
     setBulkSmsText('');
     setBulkImages([]);
     setParsedBulkItems([]);
-    alert(`총 ${newTxs.length}건의 내역이 가계부에 등록되었습니다!`);
+    const skippedCount = parsedBulkItems.length - selectedList.length;
+    alert(
+      skippedCount > 0
+        ? `총 ${newTxs.length}건이 등록되었습니다! (체크 해제된 중복 의심 ${skippedCount}건 제외)`
+        : `총 ${newTxs.length}건의 내역이 가계부에 등록되었습니다!`
+    );
   };
 
   // --- 명의 필터링 헬퍼 ---
@@ -1931,10 +2002,10 @@ ${bulkSmsText.trim()}
     return { maxDate, maxAmt };
   }, [cyclePeriodTxs]);
 
-  // --- 리포트 계산 ---
+  // --- 리포트 계산 (가계부 탭과 동일하게 급여일 기준 21일 ~ 다음 달 20일 주기 통일) ---
   const reportTxs = useMemo(() => {
-    return monthlyTxs.filter((t) => (includeSpecial ? true : !t.isSpecial));
-  }, [monthlyTxs, includeSpecial]);
+    return cyclePeriodTxs.filter((t) => (includeSpecial ? true : !t.isSpecial));
+  }, [cyclePeriodTxs, includeSpecial]);
 
   const reportIncome = reportTxs
     .filter((t) => t.type === '수입')
@@ -1951,20 +2022,24 @@ ${bulkSmsText.trim()}
       ? Math.max(0, ((reportIncome - reportExpense) / reportIncome) * 100)
       : 0;
 
-  // --- 추천 1) 실제 전월 대비 증감률 계산 & 최근 6개월 월별 소비 추이 데이터 (기준월 독립으로 앞뒤 자유 이동) ---
+  // --- 추천 1) 실제 전월 대비 증감률 계산 & 최근 6개월 월별 소비 추이 데이터 (급여일 주기 기준) ---
   const sixMonthTrend = useMemo(() => {
+    const resetDay = Number(paycheckPlan.payday) || 21;
     const result = [];
     for (let offset = 5; offset >= 0; offset--) {
       const d = new Date(chartEndYear, chartEndMonth - 1 - offset, 1);
       const y = d.getFullYear();
       const m = d.getMonth() + 1;
-      const prefix = `${y}-${String(m).padStart(2, '0')}`;
-      const txs = transactions.filter(
-        (t) =>
-          t.date.startsWith(prefix) &&
+      const range = getPaydayCycleRange(y, m, resetDay);
+      const txs = transactions.filter((t) => {
+        const dt = String(t.date || '');
+        return (
+          dt >= range.startStr &&
+          dt <= range.endStr &&
           matchOwner(t.owner) &&
           (includeSpecial ? true : !t.isSpecial)
-      );
+        );
+      });
       const inc = txs
         .filter((t) => t.type === '수입')
         .reduce((a, b) => a + b.amount, 0);
@@ -1975,6 +2050,7 @@ ${bulkSmsText.trim()}
         year: y,
         month: m,
         label: `${m}월`,
+        periodLabel: range.label,
         income: inc,
         expense: exp,
         surplus: inc - exp,
@@ -1982,24 +2058,45 @@ ${bulkSmsText.trim()}
       });
     }
     return result;
-  }, [transactions, chartEndYear, chartEndMonth, currentYear, currentMonth, ownerFilter, includeSpecial]);
+  }, [
+    transactions,
+    chartEndYear,
+    chartEndMonth,
+    currentYear,
+    currentMonth,
+    paycheckPlan.payday,
+    ownerFilter,
+    includeSpecial,
+  ]);
 
-  // 선택 월 기준 실제 전월 지출 (차트 범위와 무관하게 정확히 전월 계산)
+  // 선택 월 기준 실제 전월 주기 지출 (차트 범위와 무관하게 정확히 직전 주기 계산)
   const prevMonthExpense = useMemo(() => {
     const prevD = new Date(currentYear, currentMonth - 2, 1);
-    const prevPrefix = `${prevD.getFullYear()}-${String(
-      prevD.getMonth() + 1
-    ).padStart(2, '0')}`;
+    const prevRange = getPaydayCycleRange(
+      prevD.getFullYear(),
+      prevD.getMonth() + 1,
+      paycheckPlan.payday || 21
+    );
     return transactions
-      .filter(
-        (t) =>
-          t.date.startsWith(prevPrefix) &&
+      .filter((t) => {
+        const dt = String(t.date || '');
+        return (
+          dt >= prevRange.startStr &&
+          dt <= prevRange.endStr &&
           matchOwner(t.owner) &&
           (includeSpecial ? true : !t.isSpecial) &&
           isRealExpenseTx(t)
-      )
+        );
+      })
       .reduce((a, b) => a + b.amount, 0);
-  }, [transactions, currentYear, currentMonth, ownerFilter, includeSpecial]);
+  }, [
+    transactions,
+    currentYear,
+    currentMonth,
+    paycheckPlan.payday,
+    ownerFilter,
+    includeSpecial,
+  ]);
   const momChangePct =
     prevMonthExpense > 0
       ? ((reportExpense - prevMonthExpense) / prevMonthExpense) * 100
@@ -2319,10 +2416,10 @@ ${bulkSmsText.trim()}
     ownerFilter,
   ]);
 
-  // --- [신규 2] 고정비 · 변동비 · 목적통장 · 비정기 · 저축투자 분리 집계 ---
+  // --- [신규 2] 고정비 · 변동비 · 목적통장 · 비정기 · 저축투자 분리 집계 (21일 주기 통일) ---
   const expenseStructure = useMemo(() => {
-    const validExpenses = monthlyTxs.filter(isRealExpenseTx);
-    const savingsList = monthlyTxs.filter((t) => t.type === '저축/투자');
+    const validExpenses = cyclePeriodTxs.filter(isRealExpenseTx);
+    const savingsList = cyclePeriodTxs.filter((t) => t.type === '저축/투자');
     const purposeList = validExpenses.filter(
       (t) => t.fundingSource === '목적통장'
     );
@@ -2378,7 +2475,7 @@ ${bulkSmsText.trim()}
       netSurplus,
       fixedItems,
     };
-  }, [monthlyTxs, totalMonthIncome]);
+  }, [cyclePeriodTxs, totalMonthIncome]);
 
   const yearlyIrregular = useMemo(() => {
     const yearPrefix = `${currentYear}-`;
@@ -2611,8 +2708,8 @@ ${bulkSmsText.trim()}
         ? ((savingsInvest + Math.max(0, leftover)) / totalIncome) * 100
         : 0;
 
-    // 달력에 실제 입력된 이번 달 수입이 고정 기준보다 많으면 추가수입(야근수당/보너스) 자동 감지!
-    const actualMonthIncome = monthlyTxs
+    // 가계부에 실제 입력된 이번 주기 수입이 고정 기준보다 많으면 추가수입(야근수당/보너스) 자동 감지!
+    const actualMonthIncome = cyclePeriodTxs
       .filter((t) => t.type === '수입')
       .reduce((a, b) => a + b.amount, 0);
     const extraIncomeOverPlan =
@@ -2648,7 +2745,7 @@ ${bulkSmsText.trim()}
       actualMonthIncome,
       extraIncomeOverPlan,
     };
-  }, [paycheckPlan, fixedExpenses, monthlyBudget, loans, monthlyTxs]);
+  }, [paycheckPlan, fixedExpenses, monthlyBudget, loans, cyclePeriodTxs]);
 
   // --- [신규 6] 최근 3개월 실제 순수익(수입 - 순수소비) 평균 기반 목표 도달 계산기 ---
   const goalProjection = useMemo(() => {
@@ -2711,12 +2808,11 @@ ${bulkSmsText.trim()}
     };
   }, [transactions, ownerFilter, targetAsset, netWorth]);
 
-  // 카드값 통장별 정산 도우미 (실제 이번 달 카드 결제 내역 + 고정비 카드 결제 예정액 자동 분리)
+  // 카드값 통장별 정산 도우미 (실제 이번 주기 카드 결제 내역 + 고정비 카드 결제 예정액 자동 분리)
   const cardSettlementInfo = useMemo(() => {
-    const cardTxs = monthlyTxs.filter(
+    const cardTxs = cyclePeriodTxs.filter(
       (t) =>
-        t.type === '지출' &&
-        t.category !== '이체/카드대금' &&
+        isRealExpenseTx(t) &&
         (t.paymentMethod === '남편 카드' || t.paymentMethod === '아내 카드')
     );
 
@@ -2755,7 +2851,7 @@ ${bulkSmsText.trim()}
       plannedWooriCard: paycheckSummary.wooriCard,
       txCount: cardTxs.length,
     };
-  }, [monthlyTxs, paycheckSummary]);
+  }, [cyclePeriodTxs, paycheckSummary]);
 
   // 올해 Extra(성과급/보너스) 투자 재원 자동 집계
   const extraIncomeSummary = useMemo(() => {
@@ -4768,6 +4864,9 @@ ${bulkSmsText.trim()}
                   <span className="text-[15px] font-black text-[#191F28] tracking-tight">
                     {currentYear}년 {currentMonth}월
                   </span>
+                  <span className="text-[10px] font-bold text-slate-400">
+                    ({paydayCycleInfo.label})
+                  </span>
                   <button
                     onClick={handleNextMonth}
                     className="w-7 h-7 rounded-full bg-[#F2F4F6] hover:bg-slate-200 flex items-center justify-center text-slate-600 transition"
@@ -6578,31 +6677,51 @@ ${bulkSmsText.trim()}
               </div>
             </div>
 
-            {/* 월급날 루틴 · 고정지출 마스터 관리 (여기서 수정 후 [고정 루틴 저장하기] -> 리포트에 실시간 반영!) */}
+            {/* 월급날 루틴 · 고정지출 마스터 관리 (접기/펼치기 지원) */}
             <div className="bg-white rounded-[24px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
               <div className="flex justify-between items-center gap-2">
-                <div>
-                  <span className="text-sm font-black text-[#191F28] flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setIsSettingsRoutineOpen((prev) => !prev)}
+                  className="flex-1 text-left min-w-0"
+                >
+                  <span className="text-sm font-black text-[#191F28] flex items-center gap-1.5 flex-wrap">
                     월급날 루틴 · 고정지출 설정
+                    <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-[#F2F4F6] text-slate-600">
+                      {fixedExpenses.length}건
+                    </span>
                     {hasUnsavedRoutine && (
                       <span className="text-[10px] bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full font-extrabold">
                         저장 필요
                       </span>
                     )}
                   </span>
-                  <span className="text-[11px] text-slate-400 font-medium block mt-0.5">
-                    고정수입·고정지출·적금·투자를 수정하고 저장하면 리포트에 바로 반영됩니다
+                  <span className="text-[11px] text-slate-400 font-medium block mt-0.5 truncate">
+                    매월 {paycheckPlan.payday || 21}일 기준 · 고정수입 {Number(paycheckPlan.wifeIncome || 0) + Number(paycheckPlan.husbandIncome || 0)}만 · 항목 {fixedExpenses.length}건
                   </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setFixedModal({ open: true, item: null })}
-                  className="text-[11px] bg-[#F2F4F6] text-[#191F28] hover:bg-slate-200 px-3 py-1.5 rounded-xl font-extrabold transition shrink-0"
-                >
-                  + 항목 추가
                 </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isSettingsRoutineOpen && (
+                    <button
+                      type="button"
+                      onClick={() => setFixedModal({ open: true, item: null })}
+                      className="text-[11px] bg-[#191F28] text-white hover:bg-slate-800 px-2.5 py-1.5 rounded-xl font-extrabold transition"
+                    >
+                      + 추가
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsSettingsRoutineOpen((prev) => !prev)}
+                    className="text-[11px] font-extrabold text-slate-500 px-2.5 py-1.5 rounded-xl bg-[#F2F4F6] hover:bg-slate-200 transition"
+                  >
+                    {isSettingsRoutineOpen ? '접기 ▲' : '펼치기 ▼'}
+                  </button>
+                </div>
               </div>
 
+              {isSettingsRoutineOpen && (
+                <>
               <div className="grid grid-cols-3 gap-2 text-xs">
                 <div className="bg-[#F8FAFC] rounded-xl p-2.5">
                   <label className="text-[10px] font-bold text-slate-400 block mb-1">
@@ -6755,6 +6874,8 @@ ${bulkSmsText.trim()}
                     리포트 보기
                   </button>
                 </div>
+              )}
+                </>
               )}
             </div>
 
@@ -7462,12 +7583,74 @@ ${bulkSmsText.trim()}
                     })}
                   </div>
                 </div>
-                {parsedBulkItems.map((item, idx) => (
+                {/* 중복 의심 자동 감지 안내 배너 */}
+                {(() => {
+                  const dupCount = parsedBulkItems.filter((it) => it.isDuplicate).length;
+                  if (dupCount === 0) return null;
+                  return (
+                    <div className="bg-amber-50 border border-amber-200/80 rounded-2xl px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11px] font-bold text-amber-900">
+                        중복 의심 {dupCount}건이 자동 체크 해제되었습니다.
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setParsedBulkItems((prev) =>
+                              prev.map((it) => ({ ...it, selected: !it.isDuplicate }))
+                            )
+                          }
+                          className="text-[10px] font-extrabold bg-white border border-amber-300 text-amber-800 px-2 py-0.5 rounded-lg hover:bg-amber-100 transition"
+                        >
+                          중복 제외만
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setParsedBulkItems((prev) =>
+                              prev.map((it) => ({ ...it, selected: true }))
+                            )
+                          }
+                          className="text-[10px] font-extrabold bg-amber-600 text-white px-2 py-0.5 rounded-lg hover:bg-amber-700 transition"
+                        >
+                          전체 선택
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+                {parsedBulkItems.map((item, idx) => {
+                  const isChecked = item.selected !== false;
+                  return (
                   <div
                     key={idx}
-                    className="flex flex-col gap-1.5 bg-[#f8fbfa] p-3 rounded-2xl border border-gray-100"
+                    className={`flex flex-col gap-1.5 p-3 rounded-2xl border transition ${
+                      item.isDuplicate
+                        ? isChecked
+                          ? 'bg-amber-50/70 border-amber-300'
+                          : 'bg-amber-50/40 border-amber-200/70 opacity-65'
+                        : isChecked
+                        ? 'bg-[#f8fbfa] border-gray-100'
+                        : 'bg-slate-50 border-slate-200 opacity-60'
+                    }`}
                   >
+                    {item.isDuplicate && (
+                      <div className="flex items-center justify-between text-[10px] font-extrabold text-amber-700">
+                        <span>중복 의심 · {item.duplicateHint}</span>
+                        <span>{isChecked ? '포함됨' : '저장 제외'}</span>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between gap-2">
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={(e) => {
+                          const next = [...parsedBulkItems];
+                          next[idx] = { ...next[idx], selected: e.target.checked };
+                          setParsedBulkItems(next);
+                        }}
+                        className="accent-emerald-600 w-4 h-4 shrink-0 cursor-pointer"
+                      />
                       <input
                         type="text"
                         value={item.memo}
@@ -7547,14 +7730,23 @@ ${bulkSmsText.trim()}
                       />
                     </div>
                   </div>
-                ))}
-                <button
-                  type="button"
-                  onClick={handleSaveBulkSmsItems}
-                  className="bg-slate-900 text-white hover:bg-slate-800 transition py-2.5 rounded-xl font-extrabold mt-1"
-                >
-                  가계부에 {parsedBulkItems.length}건 일괄 저장하기
-                </button>
+                  );
+                })}
+                {(() => {
+                  const selectedCount = parsedBulkItems.filter(
+                    (it) => it.selected !== false && Number(it.amount) > 0
+                  ).length;
+                  return (
+                    <button
+                      type="button"
+                      onClick={handleSaveBulkSmsItems}
+                      disabled={selectedCount === 0}
+                      className="bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-40 transition py-2.5 rounded-xl font-extrabold mt-1"
+                    >
+                      선택한 {selectedCount}건 가계부에 일괄 저장하기
+                    </button>
+                  );
+                })()}
               </div>
             )}
           </div>
