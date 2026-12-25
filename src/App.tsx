@@ -164,6 +164,31 @@ function isRealExpenseTx(t) {
   return true;
 }
 
+// 결제수단 정산 분류 옵션 및 기존 데이터 호환 매핑 헬퍼
+const PAYMENT_METHODS = ['남편 카드', '남편 현금', '아내 카드', '아내 현금', '공동 통장'];
+
+// 순수 변동 생활비 판별 공통 헬퍼 (고정비·주거/통신·목적통장·비정기 제외 · 생활비 카드와 100% 동일 기준)
+function isPureLivingExpenseTx(t) {
+  return (
+    isRealExpenseTx(t) &&
+    !t.isFixed &&
+    !t.isSpecial &&
+    t.fundingSource !== '목적통장' &&
+    t.category !== '주거/통신'
+  );
+}
+
+function getSettlementMethod(t) {
+  const pm = String(t?.paymentMethod || '').trim();
+  if (PAYMENT_METHODS.includes(pm)) return pm;
+  if (pm === '체크카드' || pm === '현금·이체') {
+    if (t?.owner === '남편') return '남편 현금';
+    if (t?.owner === '아내') return '아내 현금';
+    return '공동 통장';
+  }
+  return pm || '미분류';
+}
+
 // 카테고리별 색상 팔레트 (원형 도넛 그래프 및 범례용)
 const CATEGORY_COLORS = {
   '식비': '#059669',
@@ -419,6 +444,7 @@ export default function App() {
     open: false,
     kind: 'expense', // 'income' | 'expense'
     sort: 'latest', // 'latest' | 'amount'
+    methodFilter: '전체',
   });
   const [paycheckPlan, setPaycheckPlan] = useState(() => ({
       payday: 21,
@@ -2180,16 +2206,8 @@ ${bulkSmsText.trim()}
     });
   }, [reportTxs, reportExpense]);
 
-  // --- [신규 1] 순수 변동 생활비 일일 권장 예산 (매월 급여일 기준 리셋) + 전월 잔액 이월(Rollover) + 남은 돈 투자/상환 전환 ---
+  // --- [신규 1] 순수 변동 생활비 일일 권장 예산 (매월 급여일 기준 리셋 · 부부 전체 합산 단일 예산 기준) ---
   const dailyBudgetInfo = useMemo(() => {
-    const isLivingTx = (t) =>
-      t.type === '지출' &&
-      t.category !== '이체/카드대금' &&
-      !t.isFixed &&
-      !t.isSpecial &&
-      t.fundingSource !== '목적통장' &&
-      t.category !== '주거/통신';
-
     const isBudgetTransferTx = (t) =>
       (t.type === '저축/투자' || t.type === '대출상환') &&
       Boolean(t.useLivingBudget);
@@ -2203,16 +2221,16 @@ ${bulkSmsText.trim()}
       resetDay
     );
 
-    // 1) 직전 주기 순수 생활비 잔액 이월 계산 (직전 주기 기록이 1건 이상 있을 때만 이월)
+    // 1) 직전 주기 부부 합산 순수 생활비 잔액 이월 계산 (상단 명의 필터와 무관하게 합산 100% 기준)
     let prevMonthRollover = 0;
     const rolloverEnabled = paycheckPlan.enableRollover !== false;
     if (rolloverEnabled) {
-      const prevTxs = transactions.filter((t) => {
+      const prevAllTxs = transactions.filter((t) => {
         const d = String(t.date || '');
-        return d >= prevRange.startStr && d <= prevRange.endStr && matchOwner(t.owner);
+        return d >= prevRange.startStr && d <= prevRange.endStr;
       });
-      const prevLivingList = prevTxs.filter(
-        (t) => isLivingTx(t) || isBudgetTransferTx(t)
+      const prevLivingList = prevAllTxs.filter(
+        (t) => isPureLivingExpenseTx(t) || isBudgetTransferTx(t)
       );
       if (prevLivingList.length > 0) {
         const prevUsed = prevLivingList.reduce((acc, t) => acc + t.amount, 0);
@@ -2220,25 +2238,37 @@ ${bulkSmsText.trim()}
       }
     }
 
-    // 2) 이번 주기 가용 생활비 예산 = 기본 예산 + 전월 이월액
+    // 2) 이번 주기 부부 합산 가용 생활비 예산 = 기본 예산 + 전월 이월액
     const effectiveBudget = Math.max(0, monthlyBudget + prevMonthRollover);
 
-    const cycleTxs = transactions.filter((t) => {
+    const curAllTxs = transactions.filter((t) => {
       const d = String(t.date || '');
-      return d >= curRange.startStr && d <= curRange.endStr && matchOwner(t.owner);
+      return d >= curRange.startStr && d <= curRange.endStr;
     });
-    const pureLivingList = cycleTxs.filter(isLivingTx);
-    const budgetTransferList = cycleTxs.filter(isBudgetTransferTx);
+    const allPureLivingList = curAllTxs.filter(isPureLivingExpenseTx);
+    const allBudgetTransferList = curAllTxs.filter(isBudgetTransferTx);
 
-    const pureMonthlyExpense = pureLivingList.reduce(
+    const totalSpentAll = allPureLivingList.reduce(
       (acc, t) => acc + t.amount,
       0
     );
-    const transferredToInvest = budgetTransferList.reduce(
+    const transferredToInvest = allBudgetTransferList.reduce(
       (acc, t) => acc + t.amount,
       0
     );
-    const totalUsedFromBudget = pureMonthlyExpense + transferredToInvest;
+    const totalUsedFromBudget = totalSpentAll + transferredToInvest;
+
+    // 명의 필터 선택 시 해당 명의 사용액만 별도 표시 (단, 예산·잔액은 항상 부부 합산 단일 풀 기준)
+    const isOwnerFiltered = ownerFilter !== '전체';
+    const ownerLivingList = isOwnerFiltered
+      ? allPureLivingList.filter((t) => t.owner === ownerFilter)
+      : allPureLivingList;
+    const displaySpent = isOwnerFiltered
+      ? ownerLivingList.reduce((acc, t) => acc + t.amount, 0)
+      : totalSpentAll;
+    const displayCount = ownerLivingList.length;
+    const ownerSharePct =
+      effectiveBudget > 0 ? Math.round((displaySpent / effectiveBudget) * 100) : 0;
 
     const remain = effectiveBudget - totalUsedFromBudget;
     const todayStr = todayInfo.dateStr;
@@ -2259,10 +2289,14 @@ ${bulkSmsText.trim()}
         ? Math.min(100, Math.round((totalUsedFromBudget / effectiveBudget) * 100))
         : 0;
     return {
-      spent: pureMonthlyExpense,
+      spent: totalSpentAll,
+      displaySpent,
+      displayCount,
+      isOwnerFiltered,
+      ownerSharePct,
       transferredToInvest,
       totalUsedFromBudget,
-      count: pureLivingList.length,
+      count: allPureLivingList.length,
       baseBudget: monthlyBudget,
       prevMonthRollover,
       effectiveBudget,
@@ -2377,7 +2411,10 @@ ${bulkSmsText.trim()}
       else if (t.paymentMethod === '아내 카드') wifeCard += t.amount;
       else if (
         t.paymentMethod === '체크카드' ||
-        t.paymentMethod === '현금·이체'
+        t.paymentMethod === '현금·이체' ||
+        t.paymentMethod === '남편 현금' ||
+        t.paymentMethod === '아내 현금' ||
+        t.paymentMethod === '공동 통장'
       ) {
         checkCash += t.amount;
       } else {
@@ -2800,7 +2837,11 @@ ${bulkSmsText.trim()}
           ? owner === '아내'
             ? '아내 카드'
             : '남편 카드'
-          : '현금·이체'),
+          : owner === '아내'
+          ? '아내 현금'
+          : owner === '남편'
+          ? '남편 현금'
+          : '공동 통장'),
     };
     if (!item.name || (item.amount <= 0 && !linkedLoanId)) return;
     const updated = fixedModal.item
@@ -3780,17 +3821,23 @@ ${bulkSmsText.trim()}
               <div className="flex justify-between items-start gap-2">
                 <div>
                   <span className="text-[11px] font-bold text-slate-400 block">
-                    {currentMonth}월 순수 생활비 ({dailyBudgetInfo.periodLabel})
-                    {dailyBudgetInfo.prevMonthRollover !== 0
-                      ? ` · 전월 이월 ${dailyBudgetInfo.prevMonthRollover >= 0 ? '+' : ''}${Math.round(dailyBudgetInfo.prevMonthRollover / 10000).toLocaleString()}만 반영`
-                      : ' · 고정비 제외'}
+                    {dailyBudgetInfo.isOwnerFiltered
+                      ? `${currentMonth}월 ${ownerFilter} 생활비 (${dailyBudgetInfo.periodLabel}) · 합산 예산 기준`
+                      : `${currentMonth}월 순수 생활비 (${dailyBudgetInfo.periodLabel})`}
+                    {!dailyBudgetInfo.isOwnerFiltered &&
+                      (dailyBudgetInfo.prevMonthRollover !== 0
+                        ? ` · 전월 이월 ${dailyBudgetInfo.prevMonthRollover >= 0 ? '+' : ''}${Math.round(dailyBudgetInfo.prevMonthRollover / 10000).toLocaleString()}만 반영`
+                        : ' · 고정비 제외')}
                   </span>
                   <div className="flex items-baseline gap-1.5 mt-0.5">
                     <span className="text-[22px] font-black text-[#191F28] tracking-tight">
-                      {dailyBudgetInfo.spent.toLocaleString()}원
+                      {dailyBudgetInfo.displaySpent.toLocaleString()}원
                     </span>
                     <span className="text-[11px] font-bold text-slate-400">
-                      {dailyBudgetInfo.count}건
+                      {dailyBudgetInfo.displayCount}건
+                      {dailyBudgetInfo.isOwnerFiltered
+                        ? ` · 예산의 ${dailyBudgetInfo.ownerSharePct}%`
+                        : ''}
                     </span>
                   </div>
                 </div>
@@ -3829,7 +3876,8 @@ ${bulkSmsText.trim()}
 
               <div className="flex flex-col gap-0.5 text-xs">
                 <span className="font-bold text-slate-700">
-                  가용 생활비 {dailyBudgetInfo.effectiveBudget.toLocaleString()}원 중{' '}
+                  {dailyBudgetInfo.isOwnerFiltered ? '합산 가용 생활비 ' : '가용 생활비 '}
+                  {dailyBudgetInfo.effectiveBudget.toLocaleString()}원 중{' '}
                   <b
                     className={
                       dailyBudgetInfo.remain >= 0
@@ -3841,6 +3889,11 @@ ${bulkSmsText.trim()}
                     {dailyBudgetInfo.remain >= 0 ? '남았어요' : '초과했어요'}
                   </b>
                 </span>
+                {dailyBudgetInfo.isOwnerFiltered && (
+                  <span className="text-[11px] font-semibold text-slate-500">
+                    부부 합산 사용 {dailyBudgetInfo.spent.toLocaleString()}원 ({dailyBudgetInfo.count}건)
+                  </span>
+                )}
                 {dailyBudgetInfo.prevMonthRollover !== 0 && (
                   <span className="text-[11px] font-semibold text-slate-400">
                     기본 목표 {dailyBudgetInfo.baseBudget.toLocaleString()}원{' '}
@@ -4242,7 +4295,12 @@ ${bulkSmsText.trim()}
               <button
                 type="button"
                 onClick={() =>
-                  setCycleListModal({ open: true, kind: 'income', sort: 'latest' })
+                  setCycleListModal({
+                    open: true,
+                    kind: 'income',
+                    sort: 'latest',
+                    methodFilter: '전체',
+                  })
                 }
                 className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100 hover:border-emerald-200 hover:bg-emerald-50/30 active:scale-[0.99] transition text-left"
               >
@@ -4259,7 +4317,12 @@ ${bulkSmsText.trim()}
               <button
                 type="button"
                 onClick={() =>
-                  setCycleListModal({ open: true, kind: 'expense', sort: 'latest' })
+                  setCycleListModal({
+                    open: true,
+                    kind: 'expense',
+                    sort: 'latest',
+                    methodFilter: '전체',
+                  })
                 }
                 className="bg-white p-3.5 rounded-2xl shadow-sm border border-gray-100 hover:border-rose-200 hover:bg-rose-50/30 active:scale-[0.99] transition text-left"
               >
@@ -4291,149 +4354,243 @@ ${bulkSmsText.trim()}
               </div>
             </div>
 
-            {/* ★ [신규] 이번 달 고정 수입·지출 아코디언 (디폴트 접힘 · 1클릭 일괄 삭제 및 최신 설정 재반영) */}
-            <div className="bg-white rounded-[26px] p-4 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-2.5">
-              <button
-                type="button"
-                onClick={() => setIsFixedAccordionOpen(!isFixedAccordionOpen)}
-                className="w-full flex justify-between items-center text-left"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="w-7 h-7 rounded-xl bg-[#F2F4F6] text-[#191F28] flex items-center justify-center shrink-0">
-                    <Landmark size={14} />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-black text-[#191F28]">
-                        {currentMonth}월 고정 수입 · 지출
-                      </span>
-                      <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-[#F2F4F6] text-slate-600">
-                        {monthRoutineTxs.length}건
-                      </span>
-                    </div>
-                    <span className="text-[10px] text-slate-400 font-semibold block truncate">
-                      {monthRoutineTxs.length > 0
-                        ? `수입 +${Math.round(
-                            monthRoutineTxs
-                              .filter((t) => t.type === '수입')
-                              .reduce((a, b) => a + b.amount, 0) / 10000
-                          ).toLocaleString()}만 · 고정/저축 ${Math.round(
-                            monthRoutineTxs
-                              .filter((t) => t.type !== '수입')
-                              .reduce((a, b) => a + b.amount, 0) / 10000
-                          ).toLocaleString()}만`
-                        : '아직 반영된 고정 내역 없음 · 눌러서 일괄 반영'}
-                    </span>
-                  </div>
-                </div>
-                <span className="text-[11px] font-extrabold text-slate-500 px-2.5 py-1 rounded-xl bg-[#F2F4F6] shrink-0">
-                  {isFixedAccordionOpen ? '접기 ▲' : '펼치기 ▼'}
-                </span>
-              </button>
+            {/* ★ [신규] 이번 달 고정 수입·지출 아코디언 (3색 요약 + 그룹별 분리 표시) */}
+            {(() => {
+              const routineIncome = monthRoutineTxs.filter((t) => t.type === '수입');
+              const routineFixedExp = monthRoutineTxs.filter(
+                (t) =>
+                  t.type === '지출' &&
+                  !(t.fundingSource === '목적통장' && Boolean(t.isRoutineEntry))
+              );
+              const routinePurpose = monthRoutineTxs.filter(
+                (t) =>
+                  t.type === '지출' &&
+                  t.fundingSource === '목적통장' &&
+                  Boolean(t.isRoutineEntry)
+              );
+              const routineSavings = monthRoutineTxs.filter(
+                (t) => t.type === '저축/투자'
+              );
+              const incSum = routineIncome.reduce((a, b) => a + b.amount, 0);
+              const fixedSum = routineFixedExp.reduce((a, b) => a + b.amount, 0);
+              const purposeSum = routinePurpose.reduce((a, b) => a + b.amount, 0);
+              const savingsSum = routineSavings.reduce((a, b) => a + b.amount, 0);
 
-              {isFixedAccordionOpen && (
-                <div className="pt-2.5 border-t border-slate-100 flex flex-col gap-2.5">
-                  <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={handleReapplyMonthRoutine}
-                      className="flex-1 text-[11px] bg-[#191F28] hover:bg-slate-800 text-white py-2 px-3 rounded-xl font-extrabold transition"
-                    >
-                      {monthRoutineTxs.length > 0
-                        ? '최신 설정으로 일괄 재반영'
-                        : `${currentMonth}월 월급·고정 일괄 반영`}
-                    </button>
-                    {monthRoutineTxs.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleDeleteMonthRoutine}
-                        className="text-[11px] bg-rose-50 hover:bg-rose-100 text-rose-600 py-2 px-3 rounded-xl font-extrabold transition shrink-0"
-                      >
-                        {currentMonth}월 고정 일괄 삭제
-                      </button>
-                    )}
-                  </div>
+              const routineSections = [
+                {
+                  key: 'fixed',
+                  title: '고정 소비',
+                  items: routineFixedExp,
+                  sum: fixedSum,
+                  badgeClass: 'bg-rose-50 text-rose-600',
+                  amtClass: 'text-rose-600',
+                  sign: '-',
+                },
+                {
+                  key: 'purpose',
+                  title: '목적적립 (통장 이동)',
+                  items: routinePurpose,
+                  sum: purposeSum,
+                  badgeClass: 'bg-amber-50 text-amber-700',
+                  amtClass: 'text-amber-700',
+                  sign: '',
+                },
+                {
+                  key: 'savings',
+                  title: '저축 · 투자',
+                  items: routineSavings,
+                  sum: savingsSum,
+                  badgeClass: 'bg-teal-50 text-teal-700',
+                  amtClass: 'text-teal-700',
+                  sign: '',
+                },
+                {
+                  key: 'income',
+                  title: '고정 수입 (월급)',
+                  items: routineIncome,
+                  sum: incSum,
+                  badgeClass: 'bg-emerald-50 text-emerald-700',
+                  amtClass: 'text-emerald-600',
+                  sign: '+',
+                },
+              ].filter((sec) => sec.items.length > 0);
 
-                  {monthRoutineTxs.length === 0 ? (
-                    <div className="text-[11px] text-slate-400 font-medium bg-[#F8FAFC] rounded-2xl p-3.5 text-center">
-                      [설정] 또는 [리포트 &gt; 월급루틴]에서 고정 항목을 설정한 뒤 위 버튼을 누르면 {currentMonth}월 급여일({currentPaydayInfo.label}) 기준으로 한 번에 반영됩니다.
-                    </div>
-                  ) : (
-                    <div className="flex flex-col gap-1.5 max-h-64 overflow-y-auto pr-0.5">
-                      {monthRoutineTxs.map((t) => (
-                        <div
-                          key={t.id}
-                          className="flex justify-between items-center px-3 py-2 bg-[#F8FAFC] rounded-2xl text-xs gap-2"
-                        >
-                          <div className="flex flex-col min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
-                                {t.owner}
-                              </span>
-                              <span className="font-bold text-[#191F28] truncate">
-                                {t.memo || t.category}
-                              </span>
-                              {t.useLivingBudget && (
-                                <span className="text-[9px] bg-blue-50 text-blue-700 font-extrabold px-1.5 py-0.5 rounded">
-                                  생활비 전환
-                                </span>
-                              )}
-                              {t.type === '저축/투자' &&
-                                (t.assetApplied ? (
-                                  <span className="text-[9px] bg-emerald-50 text-emerald-700 font-extrabold px-1.5 py-0.5 rounded">
-                                    반영됨
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleJumpToAssetReflect(t)}
-                                    className="text-[9px] bg-[#191F28] text-white px-1.5 py-0.5 rounded font-extrabold"
-                                  >
-                                    자산 반영
-                                  </button>
-                                ))}
-                            </div>
-                            <span className="text-[10px] text-slate-400 truncate">
-                              {t.date.slice(5)} · {t.note || t.category}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <span
-                              className={`text-xs font-black ${
-                                t.type === '수입'
-                                  ? 'text-emerald-600'
-                                  : t.type === '저축/투자'
-                                  ? 'text-teal-600'
-                                  : 'text-slate-800'
-                              }`}
-                            >
-                              {t.type === '수입' ? '+' : t.type === '저축/투자' ? '' : '-'}
-                              {t.amount.toLocaleString()}원
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => openEditTxModal(t)}
-                              className="text-slate-400 hover:text-emerald-600 p-0.5"
-                            >
-                              <Edit2 size={12} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteTx(t.id)}
-                              className="text-slate-400 hover:text-rose-500 p-0.5"
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </div>
+              return (
+                <div className="bg-white rounded-[26px] p-4 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setIsFixedAccordionOpen(!isFixedAccordionOpen)}
+                    className="w-full flex justify-between items-center text-left gap-2"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-xl bg-[#F2F4F6] text-[#191F28] flex items-center justify-center shrink-0">
+                        <Landmark size={14} />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-black text-[#191F28]">
+                            {currentMonth}월 고정 수입 · 지출 · 적립
+                          </span>
+                          <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded-full bg-[#F2F4F6] text-slate-600">
+                            {monthRoutineTxs.length}건
+                          </span>
                         </div>
-                      ))}
+                        <span className="text-[10px] text-slate-400 font-semibold block truncate">
+                          {monthRoutineTxs.length > 0
+                            ? incSum > 0
+                              ? `고정 월급 +${Math.round(incSum / 10000).toLocaleString()}만원 · 눌러서 상세 보기`
+                              : '고정 소비 · 목적적립 · 저축 내역 보기'
+                            : '아직 반영된 고정 내역 없음 · 눌러서 일괄 반영'}
+                        </span>
+                      </div>
+                    </div>
+                    <span className="text-[11px] font-extrabold text-slate-500 px-2.5 py-1 rounded-xl bg-[#F2F4F6] shrink-0">
+                      {isFixedAccordionOpen ? '접기 ▲' : '펼치기 ▼'}
+                    </span>
+                  </button>
+
+                  {/* 접혀 있을 때도 한눈에 보이는 3색 요약 카드 (고정 소비 / 목적적립 / 저축·투자) */}
+                  {monthRoutineTxs.length > 0 && (
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <div className="bg-rose-50/70 border border-rose-100/80 rounded-2xl px-2.5 py-2">
+                        <span className="text-[10px] font-bold text-rose-500 block">
+                          고정 소비 ({routineFixedExp.length})
+                        </span>
+                        <span className="text-xs font-black text-rose-600 block mt-0.5">
+                          {fixedSum.toLocaleString()}원
+                        </span>
+                      </div>
+                      <div className="bg-amber-50/70 border border-amber-100/80 rounded-2xl px-2.5 py-2">
+                        <span className="text-[10px] font-bold text-amber-600 block">
+                          목적적립 ({routinePurpose.length})
+                        </span>
+                        <span className="text-xs font-black text-amber-700 block mt-0.5">
+                          {purposeSum.toLocaleString()}원
+                        </span>
+                      </div>
+                      <div className="bg-teal-50/70 border border-teal-100/80 rounded-2xl px-2.5 py-2">
+                        <span className="text-[10px] font-bold text-teal-600 block">
+                          저축·투자 ({routineSavings.length})
+                        </span>
+                        <span className="text-xs font-black text-teal-700 block mt-0.5">
+                          {savingsSum.toLocaleString()}원
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {isFixedAccordionOpen && (
+                    <div className="pt-2.5 border-t border-slate-100 flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={handleReapplyMonthRoutine}
+                          className="flex-1 text-[11px] bg-[#191F28] hover:bg-slate-800 text-white py-2 px-3 rounded-xl font-extrabold transition"
+                        >
+                          {monthRoutineTxs.length > 0
+                            ? '최신 설정으로 일괄 재반영'
+                            : `${currentMonth}월 월급·고정 일괄 반영`}
+                        </button>
+                        {monthRoutineTxs.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleDeleteMonthRoutine}
+                            className="text-[11px] bg-rose-50 hover:bg-rose-100 text-rose-600 py-2 px-3 rounded-xl font-extrabold transition shrink-0"
+                          >
+                            {currentMonth}월 고정 일괄 삭제
+                          </button>
+                        )}
+                      </div>
+
+                      {monthRoutineTxs.length === 0 ? (
+                        <div className="text-[11px] text-slate-400 font-medium bg-[#F8FAFC] rounded-2xl p-3.5 text-center">
+                          [설정] 또는 [리포트 &gt; 월급루틴]에서 고정 항목을 설정한 뒤 위 버튼을 누르면 {currentMonth}월 급여일({currentPaydayInfo.label}) 기준으로 한 번에 반영됩니다.
+                        </div>
+                      ) : (
+                        <div className="flex flex-col gap-3 max-h-80 overflow-y-auto pr-0.5">
+                          {routineSections.map((sec) => (
+                            <div key={sec.key} className="flex flex-col gap-1.5">
+                              <div className="flex items-center justify-between px-1">
+                                <span
+                                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${sec.badgeClass}`}
+                                >
+                                  {sec.title} · {sec.items.length}건
+                                </span>
+                                <span className={`text-[11px] font-black ${sec.amtClass}`}>
+                                  {sec.sign}
+                                  {sec.sum.toLocaleString()}원
+                                </span>
+                              </div>
+                              {sec.items.map((t) => (
+                                <div
+                                  key={t.id}
+                                  className="flex justify-between items-center px-3 py-2 bg-[#F8FAFC] rounded-2xl text-xs gap-2"
+                                >
+                                  <div className="flex flex-col min-w-0">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+                                        {t.owner}
+                                      </span>
+                                      <span className="font-bold text-[#191F28] truncate">
+                                        {t.memo || t.category}
+                                      </span>
+                                      {t.useLivingBudget && (
+                                        <span className="text-[9px] bg-blue-50 text-blue-700 font-extrabold px-1.5 py-0.5 rounded">
+                                          생활비 전환
+                                        </span>
+                                      )}
+                                      {t.type === '저축/투자' &&
+                                        (t.assetApplied ? (
+                                          <span className="text-[9px] bg-emerald-50 text-emerald-700 font-extrabold px-1.5 py-0.5 rounded">
+                                            반영됨
+                                          </span>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleJumpToAssetReflect(t)}
+                                            className="text-[9px] bg-[#191F28] text-white px-1.5 py-0.5 rounded font-extrabold"
+                                          >
+                                            자산 반영
+                                          </button>
+                                        ))}
+                                    </div>
+                                    <span className="text-[10px] text-slate-400 truncate">
+                                      {t.date.slice(5)} · {t.note || t.category}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span className={`text-xs font-black ${sec.amtClass}`}>
+                                      {sec.sign}
+                                      {t.amount.toLocaleString()}원
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditTxModal(t)}
+                                      className="text-slate-400 hover:text-emerald-600 p-0.5"
+                                    >
+                                      <Edit2 size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteTx(t.id)}
+                                      className="text-slate-400 hover:text-rose-500 p-0.5"
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
 
-            {/* 선택 날짜 상세 내역 */}
+            {/* 선택 날짜 상세 내역 (직접 기록한 일상 내역만 깔끔하게 표시 · 고정 루틴 중복 노출 제거) */}
             <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3">
               <div className="flex justify-between items-center border-b border-slate-100 pb-2.5">
                 <div className="flex items-center gap-2">
@@ -4477,9 +4634,13 @@ ${bulkSmsText.trim()}
                     {monthlyTxs.some(
                       (t) => t.date === selectedDate && t.isRoutineEntry
                     ) && (
-                      <span className="block text-[10px] text-emerald-600 font-bold mt-1">
-                        (고정 수입·지출 내역은 위 &apos;{currentMonth}월 고정 수입·지출&apos;을 펼쳐 확인하세요)
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsFixedAccordionOpen(true)}
+                        className="block mx-auto text-[10px] text-emerald-600 hover:underline font-bold mt-1"
+                      >
+                        위 &apos;{currentMonth}월 고정 수입 · 지출 · 적립&apos; 펼쳐서 확인하기
+                      </button>
                     )}
                   </div>
                 ) : (
@@ -4513,8 +4674,8 @@ ${bulkSmsText.trim()}
                                 생활비 전환
                               </span>
                             )}
-                            {t.type === '저축/투자' && (
-                              t.assetApplied ? (
+                            {t.type === '저축/투자' &&
+                              (t.assetApplied ? (
                                 <span className="text-[9px] bg-emerald-50 text-emerald-700 font-extrabold px-1.5 py-0.5 rounded">
                                   반영됨
                                 </span>
@@ -4526,14 +4687,11 @@ ${bulkSmsText.trim()}
                                 >
                                   자산 반영
                                 </button>
-                              )
-                            )}
+                              ))}
                             {t.fundingSource === '목적통장' && (
                               <span className="text-[9px] bg-amber-50 text-amber-700 font-bold px-1.5 py-0.5 rounded">
                                 {t.linkedAccountName
                                   ? `목적통장 · ${t.linkedAccountName}`
-                                  : t.isRoutineEntry
-                                  ? '목적적립'
                                   : '목적통장'}
                               </span>
                             )}
@@ -6996,8 +7154,8 @@ ${bulkSmsText.trim()}
                 <label className="text-[11px] font-extrabold text-slate-600">
                   결제수단 (선택)
                 </label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {['남편 카드', '아내 카드', '체크카드', '현금·이체'].map((pm) => {
+                <div className="grid grid-cols-3 gap-1.5">
+                  {PAYMENT_METHODS.map((pm) => {
                     const active = txForm.paymentMethod === pm;
                     return (
                       <button
@@ -7285,7 +7443,7 @@ ${bulkSmsText.trim()}
                 <div className="flex items-center justify-between gap-1.5 bg-slate-50 px-2.5 py-2 rounded-2xl border border-slate-200/80">
                   <span className="text-[11px] font-bold text-slate-600 shrink-0">결제수단:</span>
                   <div className="flex gap-1 flex-wrap justify-end">
-                    {['남편 카드', '아내 카드', '체크카드', '현금·이체'].map((pm) => {
+                    {PAYMENT_METHODS.map((pm) => {
                       const active = bulkPaymentMethod === pm;
                       return (
                         <button
@@ -8088,17 +8246,52 @@ ${bulkSmsText.trim()}
         </div>
       )}
 
-      {/* 8) 주기별 수입 / 소비 지출 전체 내역 모달 */}
+      {/* 8) 주기별 수입 / 전체 소비 / 생활비 전체 내역 모달 (결제수단·명의별 정산 필터 포함) */}
       {cycleListModal.open && (() => {
         const isInc = cycleListModal.kind === 'income';
-        const filtered = cyclePeriodTxs
-          .filter((t) => (isInc ? t.type === '수입' : isRealExpenseTx(t)))
+        const isLiving = cycleListModal.kind === 'living';
+        const baseList = cyclePeriodTxs.filter((t) =>
+          isInc
+            ? t.type === '수입'
+            : isLiving
+            ? isPureLivingExpenseTx(t)
+            : isRealExpenseTx(t)
+        );
+        const activeMethod = isInc ? '전체' : cycleListModal.methodFilter || '전체';
+
+        // 소비 지출 / 생활비 정산 분류별 금액·건수 자동 집계
+        const bucketStats = {};
+        if (!isInc) {
+          PAYMENT_METHODS.forEach((m) => {
+            bucketStats[m] = { amt: 0, count: 0 };
+          });
+          bucketStats['미분류'] = { amt: 0, count: 0 };
+          baseList.forEach((t) => {
+            const key = getSettlementMethod(t);
+            if (!bucketStats[key]) bucketStats[key] = { amt: 0, count: 0 };
+            bucketStats[key].amt += Number(t.amount || 0);
+            bucketStats[key].count += 1;
+          });
+        }
+        const totalBaseAmt = baseList.reduce((acc, t) => acc + Number(t.amount || 0), 0);
+
+        const filtered = baseList
+          .filter((t) =>
+            isInc || activeMethod === '전체'
+              ? true
+              : getSettlementMethod(t) === activeMethod
+          )
           .sort((a, b) =>
             cycleListModal.sort === 'amount'
               ? b.amount - a.amount || String(b.date).localeCompare(String(a.date))
               : String(b.date).localeCompare(String(a.date)) || b.id - a.id
           );
         const totalAmt = filtered.reduce((acc, t) => acc + Number(t.amount || 0), 0);
+
+        const filterOrder = [
+          ...PAYMENT_METHODS,
+          ...(bucketStats['미분류']?.count > 0 ? ['미분류'] : []),
+        ];
 
         return (
           <div
@@ -8107,7 +8300,7 @@ ${bulkSmsText.trim()}
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="bg-white rounded-t-[28px] sm:rounded-[28px] p-5 w-full max-w-md max-h-[82vh] flex flex-col gap-3 shadow-2xl text-xs"
+              className="bg-white rounded-t-[28px] sm:rounded-[28px] p-5 w-full max-w-md max-h-[86vh] flex flex-col gap-3 shadow-2xl text-xs"
             >
               <div className="flex justify-between items-start gap-2">
                 <div>
@@ -8115,7 +8308,11 @@ ${bulkSmsText.trim()}
                     {paydayCycleInfo.label} · {ownerFilter} 기준
                   </span>
                   <h3 className="text-base font-black text-[#191F28]">
-                    {isInc ? '수입 전체 내역' : '소비 지출 전체 내역'}
+                    {isInc
+                      ? '수입 전체 내역'
+                      : isLiving
+                      ? '순수 생활비 내역'
+                      : '소비 지출 전체 내역'}
                   </h3>
                 </div>
                 <button
@@ -8127,15 +8324,19 @@ ${bulkSmsText.trim()}
                 </button>
               </div>
 
-              {/* 수입 / 소비 지출 전환 + 정렬 스위치 */}
+              {/* 수입 / 전체 소비 / 생활비 3단 탭 + 정렬 스위치 */}
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="inline-flex bg-[#F2F4F6] p-1 rounded-xl font-bold text-[11px]">
                   <button
                     type="button"
                     onClick={() =>
-                      setCycleListModal((prev) => ({ ...prev, kind: 'income' }))
+                      setCycleListModal((prev) => ({
+                        ...prev,
+                        kind: 'income',
+                        methodFilter: '전체',
+                      }))
                     }
-                    className={`px-3 py-1 rounded-lg transition ${
+                    className={`px-2.5 py-1 rounded-lg transition ${
                       isInc
                         ? 'bg-white text-emerald-600 shadow-sm font-extrabold'
                         : 'text-slate-500 hover:text-slate-800'
@@ -8146,15 +8347,36 @@ ${bulkSmsText.trim()}
                   <button
                     type="button"
                     onClick={() =>
-                      setCycleListModal((prev) => ({ ...prev, kind: 'expense' }))
+                      setCycleListModal((prev) => ({
+                        ...prev,
+                        kind: 'expense',
+                        methodFilter: '전체',
+                      }))
                     }
-                    className={`px-3 py-1 rounded-lg transition ${
-                      !isInc
+                    className={`px-2.5 py-1 rounded-lg transition ${
+                      !isInc && !isLiving
                         ? 'bg-white text-rose-500 shadow-sm font-extrabold'
                         : 'text-slate-500 hover:text-slate-800'
                     }`}
                   >
-                    소비 지출
+                    전체 소비
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCycleListModal((prev) => ({
+                        ...prev,
+                        kind: 'living',
+                        methodFilter: '전체',
+                      }))
+                    }
+                    className={`px-2.5 py-1 rounded-lg transition ${
+                      isLiving
+                        ? 'bg-white text-blue-600 shadow-sm font-extrabold'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    생활비
                   </button>
                 </div>
                 <div className="inline-flex bg-[#F2F4F6] p-1 rounded-xl font-bold text-[11px]">
@@ -8187,9 +8409,79 @@ ${bulkSmsText.trim()}
                 </div>
               </div>
 
+              {/* 소비 지출 정산 분류별 요약 & 원터치 필터 */}
+              {!isInc && (
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCycleListModal((prev) => ({ ...prev, methodFilter: '전체' }))
+                    }
+                    className={`px-2.5 py-2 rounded-xl border text-left transition ${
+                      activeMethod === '전체'
+                        ? 'bg-[#191F28] text-white border-[#191F28] shadow-sm'
+                        : 'bg-[#F8FAFC] text-slate-600 border-slate-200/70 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span
+                      className={`text-[10px] font-bold block ${
+                        activeMethod === '전체' ? 'text-slate-300' : 'text-slate-400'
+                      }`}
+                    >
+                      전체 ({baseList.length}건)
+                    </span>
+                    <span className="text-[11px] font-black block mt-0.5 truncate">
+                      {totalBaseAmt.toLocaleString()}원
+                    </span>
+                  </button>
+                  {filterOrder.map((methodKey) => {
+                    const stat = bucketStats[methodKey] || { amt: 0, count: 0 };
+                    const isActive = activeMethod === methodKey;
+                    const isUnassigned = methodKey === '미분류';
+                    return (
+                      <button
+                        key={methodKey}
+                        type="button"
+                        onClick={() =>
+                          setCycleListModal((prev) => ({
+                            ...prev,
+                            methodFilter: isActive ? '전체' : methodKey,
+                          }))
+                        }
+                        className={`px-2.5 py-2 rounded-xl border text-left transition ${
+                          isActive
+                            ? 'bg-[#191F28] text-white border-[#191F28] shadow-sm'
+                            : isUnassigned
+                            ? 'bg-amber-50/80 text-amber-800 border-amber-200 hover:bg-amber-100/70'
+                            : stat.count > 0
+                            ? 'bg-[#F8FAFC] text-slate-700 border-slate-200/70 hover:bg-slate-100'
+                            : 'bg-slate-50/50 text-slate-400 border-slate-100'
+                        }`}
+                      >
+                        <span
+                          className={`text-[10px] font-bold block truncate ${
+                            isActive
+                              ? 'text-slate-300'
+                              : isUnassigned
+                              ? 'text-amber-700'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {methodKey} ({stat.count})
+                        </span>
+                        <span className="text-[11px] font-black block mt-0.5 truncate">
+                          {stat.amt.toLocaleString()}원
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               {/* 합계 요약 바 */}
               <div className="bg-[#F8FAFC] rounded-2xl px-3.5 py-2.5 flex justify-between items-center">
                 <span className="font-bold text-slate-500">
+                  {!isInc && activeMethod !== '전체' ? `[${activeMethod}] ` : ''}
                   총 <b className="text-[#191F28]">{filtered.length}건</b>
                 </span>
                 <span
@@ -8203,10 +8495,12 @@ ${bulkSmsText.trim()}
               </div>
 
               {/* 내역 스크롤 목록 */}
-              <div className="flex-1 overflow-y-auto flex flex-col gap-1.5 pr-0.5 min-h-[160px]">
+              <div className="flex-1 overflow-y-auto flex flex-col gap-1.5 pr-0.5 min-h-[140px]">
                 {filtered.length === 0 ? (
-                  <div className="py-12 text-center text-slate-400 font-semibold">
-                    해당 기간에 등록된 {isInc ? '수입' : '소비 지출'} 내역이 없습니다.
+                  <div className="py-10 text-center text-slate-400 font-semibold">
+                    {!isInc && activeMethod !== '전체'
+                      ? `[${activeMethod}] 분류에 해당하는 내역이 없습니다.`
+                      : `해당 기간에 등록된 ${isInc ? '수입' : '소비 지출'} 내역이 없습니다.`}
                   </div>
                 ) : (
                   filtered.map((t) => {
@@ -8215,6 +8509,7 @@ ${bulkSmsText.trim()}
                       dParts.length === 3
                         ? `${Number(dParts[1])}/${Number(dParts[2])}`
                         : t.date;
+                    const methodLabel = !isInc ? getSettlementMethod(t) : '';
                     return (
                       <button
                         key={t.id}
@@ -8239,7 +8534,17 @@ ${bulkSmsText.trim()}
                           </div>
                           <div className="flex items-center gap-1.5 text-[10px] text-slate-400 flex-wrap">
                             <span>{t.category}</span>
-                            {t.paymentMethod && <span>· {t.paymentMethod}</span>}
+                            {!isInc && (
+                              <span
+                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                                  methodLabel === '미분류'
+                                    ? 'bg-amber-50 text-amber-700'
+                                    : 'bg-slate-200/70 text-slate-700'
+                                }`}
+                              >
+                                {methodLabel}
+                              </span>
+                            )}
                             {t.isFixed && (
                               <span className="text-[9px] bg-blue-50 text-blue-700 font-bold px-1.5 py-0.5 rounded">
                                 고정비
