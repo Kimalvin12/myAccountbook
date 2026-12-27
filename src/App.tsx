@@ -28,6 +28,8 @@ import {
   Image as ImageIcon,
   Camera,
   Search,
+  Sun,
+  Moon,
 } from 'lucide-react';
 
 // --- Firebase SDK 임포트 및 초기화 ---
@@ -202,6 +204,8 @@ const CATEGORY_COLORS = {
   '용돈/기타': '#64748b',
   '급여': '#059669',
   '부수입': '#34d399',
+  '저축/투자': '#0d9488',
+  '대출상환': '#7c3aed',
   '이체/카드대금': '#6366f1',
 };
 
@@ -217,7 +221,149 @@ const EXPENSE_CATEGORIES = [
   '용돈/기타',
 ];
 
-const ALL_CATEGORIES = [...EXPENSE_CATEGORIES, '급여', '부수입', '이체/카드대금'];
+const ALL_CATEGORIES = [
+  ...EXPENSE_CATEGORIES,
+  '저축/투자',
+  '대출상환',
+  '급여',
+  '부수입',
+  '이체/카드대금',
+];
+
+// 중복 내역 판별용 한글 자모 분해 · 편집거리 · 다중 신호 매칭 공통 헬퍼
+function normalizeMemoForCompare(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[\s()[\]㈜·.\-_]/g, '')
+    .replace(/주식회사/g, '');
+}
+
+function decomposeHangul(str) {
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xac00 && code <= 0xd7a3) {
+      const idx = code - 0xac00;
+      const cho = Math.floor(idx / 588);
+      const jung = Math.floor((idx % 588) / 28);
+      const jong = idx % 28;
+      out += String.fromCharCode(0x1100 + cho, 0x1161 + jung);
+      if (jong > 0) out += String.fromCharCode(0x11a7 + jong);
+    } else {
+      out += str[i];
+    }
+  }
+  return out;
+}
+
+function levenshteinDistance(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Array(n + 1);
+  let curr = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n];
+}
+
+function isMemoSimilar(a, b) {
+  const na = normalizeMemoForCompare(a);
+  const nb = normalizeMemoForCompare(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const minLen = Math.min(na.length, nb.length);
+  if (minLen >= 2 && (na.includes(nb) || nb.includes(na))) return true;
+  if (minLen >= 3 && levenshteinDistance(na, nb) <= 1) return true;
+  if (minLen >= 2) {
+    const ja = decomposeHangul(na);
+    const jb = decomposeHangul(nb);
+    const maxJamo = Math.max(ja.length, jb.length);
+    if (maxJamo > 0) {
+      const sim = 1 - levenshteinDistance(ja, jb) / maxJamo;
+      if (sim >= 0.72) return true;
+    }
+  }
+  return false;
+}
+
+function findStrongDuplicateTx(list, candidate) {
+  const cDate = String(candidate.date || '');
+  const cAmt = Number(candidate.amount || 0);
+  const cType = candidate.type || '지출';
+  const cCat = String(candidate.category || '');
+  const cOwner = String(candidate.owner || '');
+  const cMethod = getSettlementMethod(candidate);
+
+  for (const t of list) {
+    if (
+      String(t.date || '') !== cDate ||
+      Number(t.amount || 0) !== cAmt ||
+      (t.type || '지출') !== cType
+    ) {
+      continue;
+    }
+    // 신호 1: 오타·표현 유사도 매칭 (한글 자모/편집거리)
+    if (isMemoSimilar(t.memo, candidate.memo)) {
+      return { tx: t, reason: '비슷한 내용' };
+    }
+    // 신호 2: 같은 카테고리 + 같은 명의/결제수단 (내용 표현이 달라도 동일 결제 의심)
+    const sameCategory = Boolean(cCat && t.category && t.category === cCat);
+    if (sameCategory) {
+      const tMethod = getSettlementMethod(t);
+      const bothHaveMethod = tMethod !== '미분류' && cMethod !== '미분류';
+      const sameActor = bothHaveMethod
+        ? tMethod === cMethod
+        : Boolean(cOwner && t.owner && t.owner === cOwner);
+      if (sameActor) {
+        return { tx: t, reason: '같은 카테고리·명의' };
+      }
+    }
+  }
+  return null;
+}
+
+// 문자·일상어 텍스트에서 명의(남편/아내/공동)와 결제수단(5종) 자동 추출 헬퍼
+function extractOwnerAndPaymentMethod(rawText) {
+  const text = String(rawText || '');
+  const hasHusband = /(남편|신랑|오빠)/.test(text);
+  const hasWife = /(아내|와이프|부인)/.test(text);
+  const hasShared = /(공동|부부|공용|모임통장|생활비통장|공동통장)/.test(text);
+  const hasCash = /(현금|체크카드|체크|체카|계좌이체|이체|현금영수증)/.test(text);
+  const hasCard = !hasCash && /(카드|신카|신용카드)/.test(text);
+  const hasSharedAccount = /(모임통장|생활비통장|공동통장|공동\s*통장|부부\s*통장)/.test(text);
+
+  let owner = '';
+  let paymentMethod = '';
+
+  if (hasHusband && !hasWife) {
+    owner = '남편';
+    if (hasCash) paymentMethod = '남편 현금';
+    else if (hasCard) paymentMethod = '남편 카드';
+  } else if (hasWife && !hasHusband) {
+    owner = '아내';
+    if (hasCash) paymentMethod = '아내 현금';
+    else if (hasCard) paymentMethod = '아내 카드';
+  } else if (hasShared || hasSharedAccount) {
+    owner = '공동';
+    if (hasSharedAccount || hasCash || hasCard || /통장/.test(text)) {
+      paymentMethod = '공동 통장';
+    }
+  }
+
+  return { owner, paymentMethod };
+}
 
 // 원터치 추천 검색 태그 목록 (그림 없이 깔끔하고 세련된 미니멀 텍스트 칩)
 const QUICK_FILTER_TAGS = [
@@ -351,6 +497,16 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('activeTab', activeTab);
   }, [activeTab]);
+
+  // 다크모드 상태 (localStorage 영구 저장)
+  const [darkMode, setDarkMode] = useState(
+    () => localStorage.getItem('darkMode') === 'true'
+  );
+  useEffect(() => {
+    localStorage.setItem('darkMode', String(darkMode));
+    document.body.style.backgroundColor = darkMode ? '#0B1120' : '#F2F4F6';
+    document.documentElement.style.colorScheme = darkMode ? 'dark' : 'light';
+  }, [darkMode]);
 
   // Pretendard 웹폰트 & 숫자 폭 정렬(tabular-nums) 자동 로드
   useEffect(() => {
@@ -582,40 +738,97 @@ export default function App() {
   const [searchSort, setSearchSort] = useState('latest'); // 'latest' | 'amount'
   const [netWorthSnapshots, setNetWorthSnapshots] = useState([]); // [{ ym, netWorth, cash, stock, realEstate, loan, savedAt }]
 
-  // --- Firebase 실시간 동기화 (방 문서가 있을 때만 안전하게 읽어오며 절대 초기값으로 덮어쓰지 않음) ---
+  // --- Firebase 실시간 동기화 (방 코드별 고유 데이터 완전 분리 · 이전 방 데이터 즉시 초기화 · 로드 전 쓰기 차단) ---
   useEffect(() => {
     localStorage.setItem('roomCode', roomCode);
+    setTempRoomCode(roomCode);
+
+    // 1) 방 전환 즉시 클라우드 쓰기 잠금 및 이전 방 화면 상태 완전 초기화
+    isCloudReadyRef.current = false;
+    setSyncStatus(`데이터 불러오는 중 · ${roomCode}`);
+    setTransactions([]);
+    setAccounts([]);
+    setRealEstates([]);
+    setLoans([]);
+    setStocks([]);
+    setFixedExpenses([]);
+    setNetWorthSnapshots([]);
+    setPaycheckPlan({
+      payday: 21,
+      wifeIncome: '0',
+      husbandIncome: '0',
+      enableRollover: true,
+    });
+    setTaxProfile({ husbandSalary: '', wifeSalary: '' });
+    setTargetAsset(1500000000);
+    setMonthlyBudget(1000000);
+    setCalcStockId('');
+    setAddPrice('');
+    setHasUnsavedRoutine(false);
+    setRoutineSavedMsg('');
+
+    // 방 코드별 AI 리포트·질답 기록 분리 로드
+    const savedReport =
+      localStorage.getItem(`lastAiReport_${roomCode}`) ??
+      (roomCode === 'KKsweethome' ? localStorage.getItem('lastAiReport') || '' : '');
+    setAiReport(savedReport);
+    try {
+      const savedFollowUps =
+        localStorage.getItem(`lastAiFollowUps_${roomCode}`) ??
+        (roomCode === 'KKsweethome' ? localStorage.getItem('lastAiFollowUps') : null);
+      const parsedFollowUps = savedFollowUps ? JSON.parse(savedFollowUps) : [];
+      setAiFollowUps(Array.isArray(parsedFollowUps) ? parsedFollowUps : []);
+    } catch (e) {
+      setAiFollowUps([]);
+    }
+
+    // 2) 새 방 문서 구독 (문서가 있으면 로드, 없으면 깨끗한 새 방으로 시작 · 자동 덮어쓰기 금지)
     const docRef = doc(db, 'budgets', roomCode);
     const unsubscribe = onSnapshot(
       docRef,
       (docSnap) => {
         if (docSnap.exists()) {
           const data = docSnap.data();
-          if (Array.isArray(data.transactions)) setTransactions(data.transactions);
-          if (Array.isArray(data.accounts)) setAccounts(data.accounts);
-          if (Array.isArray(data.realEstates)) setRealEstates(data.realEstates);
-          if (Array.isArray(data.loans)) setLoans(data.loans);
-          if (Array.isArray(data.stocks)) setStocks(data.stocks);
-          if (Array.isArray(data.fixedExpenses)) setFixedExpenses(data.fixedExpenses);
+          setTransactions(Array.isArray(data.transactions) ? data.transactions : []);
+          setAccounts(Array.isArray(data.accounts) ? data.accounts : []);
+          setRealEstates(Array.isArray(data.realEstates) ? data.realEstates : []);
+          setLoans(Array.isArray(data.loans) ? data.loans : []);
+          setStocks(Array.isArray(data.stocks) ? data.stocks : []);
+          setFixedExpenses(Array.isArray(data.fixedExpenses) ? data.fixedExpenses : []);
           if (data.paycheckPlan && typeof data.paycheckPlan === 'object') {
-            setPaycheckPlan((prev) => ({ ...prev, ...data.paycheckPlan }));
+            setPaycheckPlan({
+              payday: 21,
+              wifeIncome: '0',
+              husbandIncome: '0',
+              enableRollover: true,
+              ...data.paycheckPlan,
+            });
+          } else {
+            setPaycheckPlan({
+              payday: 21,
+              wifeIncome: '0',
+              husbandIncome: '0',
+              enableRollover: true,
+            });
           }
           if (data.taxProfile && typeof data.taxProfile === 'object') {
             setTaxProfile({
               husbandSalary: data.taxProfile.husbandSalary ?? '',
               wifeSalary: data.taxProfile.wifeSalary ?? '',
             });
+          } else {
+            setTaxProfile({ husbandSalary: '', wifeSalary: '' });
           }
-          if (typeof data.targetAsset === 'number') setTargetAsset(data.targetAsset);
-          if (typeof data.monthlyBudget === 'number') setMonthlyBudget(data.monthlyBudget);
-          if (Array.isArray(data.netWorthSnapshots)) {
-            setNetWorthSnapshots(data.netWorthSnapshots);
-          }
+          setTargetAsset(typeof data.targetAsset === 'number' ? data.targetAsset : 1500000000);
+          setMonthlyBudget(typeof data.monthlyBudget === 'number' ? data.monthlyBudget : 1000000);
+          setNetWorthSnapshots(
+            Array.isArray(data.netWorthSnapshots) ? data.netWorthSnapshots : []
+          );
           isCloudReadyRef.current = true;
           setSyncStatus(`실시간 함께 쓰는 중 · ${roomCode}`);
         } else {
           isCloudReadyRef.current = true;
-          setSyncStatus(`연동 대기중 · ${roomCode}`);
+          setSyncStatus(`새 공유방 · ${roomCode}`);
         }
       },
       (error) => {
@@ -787,15 +1000,21 @@ export default function App() {
     throw lastErr || new Error('Gemini 응답 실패');
   };
 
-  // --- 실시간 Gemini AI 분석 리포트 호출 ---
-  const [aiReport, setAiReport] = useState(() => localStorage.getItem('lastAiReport') || '');
+  // --- 실시간 Gemini AI 분석 리포트 호출 (방 코드별 독립 저장) ---
+  const [aiReport, setAiReport] = useState(
+    () =>
+      localStorage.getItem(`lastAiReport_${roomCode}`) ??
+      (roomCode === 'KKsweethome' ? localStorage.getItem('lastAiReport') || '' : '')
+  );
   const [aiModelName, setAiModelName] = useState(
     () => localStorage.getItem('lastAiModelName') || 'gemini-flash-latest'
   );
   const [isAiLoading, setIsAiLoading] = useState(false);
   const [aiFollowUps, setAiFollowUps] = useState(() => {
     try {
-      const saved = localStorage.getItem('lastAiFollowUps');
+      const saved =
+        localStorage.getItem(`lastAiFollowUps_${roomCode}`) ??
+        (roomCode === 'KKsweethome' ? localStorage.getItem('lastAiFollowUps') : null);
       const parsed = saved ? JSON.parse(saved) : [];
       return Array.isArray(parsed) ? parsed : [];
     } catch (e) {
@@ -957,8 +1176,8 @@ ${fullContext}
       const text = cleanAiPlainText(rawText);
       setAiReport(text);
       setAiFollowUps([]);
-      localStorage.setItem('lastAiReport', text);
-      localStorage.removeItem('lastAiFollowUps');
+      localStorage.setItem(`lastAiReport_${roomCode}`, text);
+      localStorage.removeItem(`lastAiFollowUps_${roomCode}`);
     } catch (e) {
       console.error('Gemini API Error:', e);
       alert(`[AI 오류 상세] ${e.message || e}`);
@@ -969,7 +1188,7 @@ ${fullContext}
 
   const handleClearAiFollowUps = () => {
     setAiFollowUps([]);
-    localStorage.removeItem('lastAiFollowUps');
+    localStorage.removeItem(`lastAiFollowUps_${roomCode}`);
   };
 
   const handleAskAiFollowUp = async (e) => {
@@ -1015,7 +1234,7 @@ ${question}
       const nextList = [...aiFollowUps, { id: Date.now(), q: question, a: answer }];
       setAiFollowUps(nextList);
       setAiFollowUpInput('');
-      localStorage.setItem('lastAiFollowUps', JSON.stringify(nextList));
+      localStorage.setItem(`lastAiFollowUps_${roomCode}`, JSON.stringify(nextList));
     } catch (err) {
       console.error('Gemini Follow-up Error:', err);
       alert(`[AI 추가 질문 오류] ${err.message || err}`);
@@ -1392,7 +1611,11 @@ ${question}
         }
       }
 
-      // 한 줄짜리 간편 입력 (예: "점심 9천원", "커피 5,500원") 처리
+      // 명의(남편/아내/공동) 및 결제수단 자동 추출
+      const { owner: detectedOwner, paymentMethod: detectedPm } =
+        extractOwnerAndPaymentMethod(block);
+
+      // 한 줄짜리 간편 입력 (예: "점심 9천원", "점심 김치찌개 11,000원 남편 카드로 결제") 처리
       if (!store || store === block) {
         store = block
           .replace(/\[Web발신\]/gi, '')
@@ -1400,7 +1623,13 @@ ${question}
           .replace(/\d+(?:\.\d+)?\s*[만천]\s*원?/g, '')
           .replace(/[\d,]+\s*원/g, '')
           .replace(/\d{1,2}[/.]\d{1,2}(\s+\d{1,2}:\d{2})?/g, '')
-          .replace(/(일시불|할부|승인|결제|결재)/g, '')
+          .replace(
+            /(남편|신랑|오빠|아내|와이프|부인|공동|부부)\s*(신용카드|체크카드|카드|신카|체카|현금|통장|모임통장|계좌이체|이체)(?:로|으로|에서|에)?/g,
+            ''
+          )
+          .replace(/(모임통장|생활비통장|공동통장|체크카드|신용카드|카드|현금|계좌이체)(?:로|으로|에서|에)?/g, '')
+          .replace(/(일시불|할부|승인|결제|결재|지출|사용|냈음|냄|삼|샀음)/g, '')
+          .replace(/\s+/g, ' ')
           .trim();
       }
 
@@ -1410,7 +1639,8 @@ ${question}
         type: '지출',
         category,
         amount: amount || '',
-        owner: ownerFilter === '전체' ? '공동' : ownerFilter,
+        owner: detectedOwner || (ownerFilter === '전체' ? '공동' : ownerFilter),
+        paymentMethod: detectedPm || '',
         memo: store || '카드 결제',
         note: '',
       };
@@ -1419,17 +1649,6 @@ ${question}
 
   // 캡처·문자 일괄 입력 중복 감지 헬퍼 (기존 저장 내역 및 동일 배치 내 겹침 자동 판별)
   const annotateBulkDuplicates = (rawItems) => {
-    const normMemo = (s) =>
-      String(s || '')
-        .toLowerCase()
-        .replace(/[\s()[\]㈜·.\-_]/g, '')
-        .replace(/주식회사/g, '');
-    const isMemoSimilar = (a, b) => {
-      const na = normMemo(a);
-      const nb = normMemo(b);
-      if (!na || !nb) return true;
-      return na === nb || na.includes(nb) || nb.includes(na);
-    };
     const seenInBatch = [];
     return rawItems
       .filter((i) => Number(i.amount) > 0)
@@ -1437,20 +1656,21 @@ ${question}
         const itemType = item.type || '지출';
         const itemDate = String(item.date || '');
         const itemAmt = Number(item.amount || 0);
-        const existingMatch = transactions.find(
-          (t) =>
-            String(t.date || '') === itemDate &&
-            Number(t.amount || 0) === itemAmt &&
-            (t.type || '지출') === itemType &&
-            isMemoSimilar(t.memo, item.memo)
-        );
+        const existingDup = findStrongDuplicateTx(transactions, {
+          ...item,
+          date: itemDate,
+          amount: itemAmt,
+          type: itemType,
+        });
+        const existingMatch = existingDup ? existingDup.tx : null;
         const batchMatch = !existingMatch
           ? seenInBatch.find(
               (prev) =>
                 prev.date === itemDate &&
                 prev.amount === itemAmt &&
                 prev.type === itemType &&
-                isMemoSimilar(prev.memo, item.memo)
+                (isMemoSimilar(prev.memo, item.memo) ||
+                  (!normalizeMemoForCompare(prev.memo) && !normalizeMemoForCompare(item.memo)))
             )
           : null;
         seenInBatch.push({
@@ -1461,7 +1681,7 @@ ${question}
         });
         const isDuplicate = Boolean(existingMatch || batchMatch);
         const duplicateHint = existingMatch
-          ? `기존 내역 중복 (${existingMatch.memo || existingMatch.category})`
+          ? `기존 내역 중복 · ${existingDup.reason} (${existingMatch.memo || existingMatch.category})`
           : batchMatch
           ? '올린 캡처/문자 내 중복'
           : '';
@@ -1651,18 +1871,27 @@ ${question}
         return;
       }
       const firstParsed = allParsed[0] || parseRawSmsBlocks(smsText)[0];
-      let finalData = { ...firstParsed };
+      const detectedMeta = extractOwnerAndPaymentMethod(smsText);
+      let finalData = {
+        ...firstParsed,
+        owner: detectedMeta.owner || firstParsed?.owner || '',
+        paymentMethod: detectedMeta.paymentMethod || firstParsed?.paymentMethod || '',
+      };
 
-      // 2차: Gemini API 키가 있으면 애매한 식당/상점 이름까지 AI가 정확히 카테고리 분류
+      // 2차: Gemini API 키가 있으면 애매한 식당/상점 이름과 명의·결제수단까지 AI가 정확히 분류
       if (getGeminiApiKey()) {
         try {
           const prompt = `다음 한국 카드 결제 문자(또는 지출 메모)를 분석해서 JSON 객체로만 답해줘.
 허용 카테고리 목록: ${EXPENSE_CATEGORIES.join(', ')}
+허용 명의(owner) 목록: 남편, 아내, 공동 (문장에 언급이 전혀 없으면 빈 문자열 "")
+허용 결제수단(paymentMethod) 목록: ${PAYMENT_METHODS.join(', ')} (문장에 언급이 전혀 없으면 빈 문자열 "")
 - 식당, 밥집, 고깃집, 분식, 치킨, 배달, 카페, 빵집 등은 반드시 "외식/카페"로 분류할 것.
 - 마트, 편의점, 식자재, 정육점, 반찬가게 등은 "식비"로 분류할 것.
 - 통신사(LGU+, KT, SKT), 관리비, 가스, 전기, 보험은 "주거/통신"으로 분류할 것.
 - 주유소, 택시, 기차, 버스, 주차, 하이패스는 "교통/차량"으로 분류할 것.
 - 약국, 병원, 의원, 치과, 한의원은 "의료/건강"으로 분류할 것.
+- "남편 카드"·"남편 신용카드"면 owner="남편", paymentMethod="남편 카드" / "남편 현금"·"남편 체크카드"면 owner="남편", paymentMethod="남편 현금" / "아내 카드"면 owner="아내", paymentMethod="아내 카드" / "아내 현금"·"아내 체크"면 owner="아내", paymentMethod="아내 현금" / "공동 통장"·"모임통장"이면 owner="공동", paymentMethod="공동 통장".
+- memo에는 금액·결제수단·명의("남편 카드로 결제" 등)를 빼고 가맹점명·내용만 깔끔하게 적을 것.
 
 입력 문자:
 """
@@ -1672,7 +1901,7 @@ ${smsText.trim()}
 출력 형식 (순수 JSON만 출력):
 {"date": "YYYY-MM-DD (연도가 없으면 ${currentYear}년 기준, 날짜가 아예 없으면 ${
             selectedDate || todayInfo.dateStr
-          })", "amount": 숫자만, "memo": "가맹점명/사용처 깔끔하게", "category": "위 허용 카테고리 중 정확히 하나"}`;
+          })", "amount": 숫자만, "memo": "가맹점명/사용처 깔끔하게", "category": "위 허용 카테고리 중 정확히 하나", "owner": "남편|아내|공동 또는 빈문자열", "paymentMethod": "남편 카드|남편 현금|아내 카드|아내 현금|공동 통장 또는 빈문자열"}`;
 
           const aiResText = await callGeminiText(prompt, false);
           const jsonMatch = aiResText.match(/\{[\s\S]*\}/);
@@ -1692,6 +1921,23 @@ ${smsText.trim()}
             ) {
               finalData.date = aiParsed.date;
             }
+            if (
+              aiParsed.owner &&
+              ['남편', '아내', '공동'].includes(String(aiParsed.owner).trim())
+            ) {
+              finalData.owner = String(aiParsed.owner).trim();
+            }
+            if (
+              aiParsed.paymentMethod &&
+              PAYMENT_METHODS.includes(String(aiParsed.paymentMethod).trim())
+            ) {
+              finalData.paymentMethod = String(aiParsed.paymentMethod).trim();
+              if (!finalData.owner || finalData.owner === '공동') {
+                if (finalData.paymentMethod.startsWith('남편')) finalData.owner = '남편';
+                else if (finalData.paymentMethod.startsWith('아내')) finalData.owner = '아내';
+                else if (finalData.paymentMethod === '공동 통장') finalData.owner = '공동';
+              }
+            }
           }
         } catch (e) {
           console.warn('AI 문자 상세 분류 폴백(내장 사전 사용):', e);
@@ -1704,6 +1950,8 @@ ${smsText.trim()}
         type: '지출',
         category: finalData.category || '식비',
         amount: finalData.amount ? formatCommaNumber(finalData.amount) : prev.amount,
+        owner: finalData.owner || prev.owner,
+        paymentMethod: finalData.paymentMethod || prev.paymentMethod,
         memo: finalData.memo || prev.memo,
       }));
     } finally {
@@ -3330,6 +3578,29 @@ ${bulkSmsText.trim()}
       return;
     }
 
+    // 단건 신규 저장 시 다중 신호 중복 사전 감지 (오타·자모 유사도 + 카테고리·명의/결제수단 조합)
+    if (!editingTx) {
+      const dupResult = findStrongDuplicateTx(transactions, {
+        date: txForm.date,
+        amount: rawNum,
+        type: txForm.type,
+        category: txForm.category,
+        owner: txForm.owner,
+        paymentMethod: txForm.paymentMethod,
+        memo: txForm.memo,
+      });
+      if (dupResult) {
+        const duplicateTx = dupResult.tx;
+        const dupMsg = [
+          `이미 중복으로 보이는 내역이 있어요 (${dupResult.reason}). 그래도 새로 저장할까요?`,
+          '',
+          `• 기존 내역: ${duplicateTx.date} · ${duplicateTx.memo || duplicateTx.category} · ${Number(duplicateTx.amount || 0).toLocaleString()}원 (${duplicateTx.category} / ${duplicateTx.owner}${duplicateTx.paymentMethod ? ' · ' + duplicateTx.paymentMethod : ''})`,
+          `• 입력 내역: ${txForm.date} · ${txForm.memo || txForm.category} · ${rawNum.toLocaleString()}원 (${txForm.category} / ${txForm.owner}${txForm.paymentMethod ? ' · ' + txForm.paymentMethod : ''})`,
+        ].join('\n');
+        if (!window.confirm(dupMsg)) return;
+      }
+    }
+
     // 대출 원금 상환 및 목적통장 출금 자동 연동
     let nextLoans = loans;
     let nextRealEstates = realEstates;
@@ -3862,16 +4133,196 @@ ${bulkSmsText.trim()}
   };
 
   return (
-    <div className="min-h-screen bg-[#F2F4F6] text-[#191F28] pb-28">
+    <div
+      className={`min-h-screen pb-28 transition-colors duration-200 ${
+        darkMode
+          ? 'app-dark bg-[#0B1120] text-slate-100'
+          : 'bg-[#F2F4F6] text-[#191F28]'
+      }`}
+    >
+      {darkMode && (
+        <style>{`
+          .app-dark header {
+            background-color: rgba(21, 30, 46, 0.92) !important;
+            border-color: rgba(51, 65, 85, 0.75) !important;
+          }
+          .app-dark nav > div {
+            background-color: rgba(21, 30, 46, 0.94) !important;
+            border-color: rgba(51, 65, 85, 0.8) !important;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45) !important;
+          }
+          .app-dark .bg-white,
+          .app-dark .bg-white\\/95,
+          .app-dark .bg-white\\/92,
+          .app-dark .bg-white\\/90,
+          .app-dark .bg-white\\/85 {
+            background-color: #151E2E !important;
+          }
+          .app-dark .bg-\\[\\#F2F4F6\\] .bg-white,
+          .app-dark .bg-slate-100 .bg-white {
+            background-color: #273549 !important;
+          }
+          .app-dark .bg-\\[\\#F2F4F6\\],
+          .app-dark .bg-\\[\\#F8FAFC\\],
+          .app-dark .bg-\\[\\#f8fbfa\\],
+          .app-dark .bg-slate-50,
+          .app-dark .bg-slate-100,
+          .app-dark .bg-gray-50,
+          .app-dark .bg-gray-100 {
+            background-color: #1E293B !important;
+          }
+          .app-dark .hover\\:bg-slate-50:hover,
+          .app-dark .hover\\:bg-slate-100:hover,
+          .app-dark .hover\\:bg-slate-200\\/70:hover,
+          .app-dark .hover\\:bg-gray-50:hover {
+            background-color: #273549 !important;
+          }
+          .app-dark .bg-slate-200,
+          .app-dark .bg-slate-200\\/70 {
+            background-color: #334155 !important;
+          }
+          .app-dark .border-slate-100,
+          .app-dark .border-slate-200,
+          .app-dark .border-slate-200\\/60,
+          .app-dark .border-slate-200\\/70,
+          .app-dark .border-slate-200\\/80,
+          .app-dark .border-gray-100,
+          .app-dark .border-gray-200 {
+            border-color: #263348 !important;
+          }
+          .app-dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
+          .app-dark .divide-gray-100 > :not([hidden]) ~ :not([hidden]) {
+            border-color: #263348 !important;
+          }
+          .app-dark .text-\\[\\#191F28\\],
+          .app-dark .text-slate-900,
+          .app-dark .text-gray-900 {
+            color: #F1F5F9 !important;
+          }
+          .app-dark .text-slate-800,
+          .app-dark .text-gray-800 {
+            color: #E2E8F0 !important;
+          }
+          .app-dark .text-slate-700,
+          .app-dark .text-gray-700 {
+            color: #CBD5E1 !important;
+          }
+          .app-dark .text-slate-600,
+          .app-dark .text-gray-600 {
+            color: #94A3B8 !important;
+          }
+          .app-dark .text-slate-500,
+          .app-dark .text-gray-500 {
+            color: #94A3B8 !important;
+          }
+          .app-dark .text-slate-400,
+          .app-dark .text-gray-400 {
+            color: #64748B !important;
+          }
+          .app-dark .bg-\\[\\#191F28\\],
+          .app-dark .bg-slate-900 {
+            background-color: #253349 !important;
+            border-color: #334155 !important;
+          }
+          .app-dark .bg-emerald-50,
+          .app-dark .bg-emerald-50\\/70,
+          .app-dark .bg-emerald-50\\/50 {
+            background-color: rgba(16, 185, 129, 0.14) !important;
+          }
+          .app-dark .bg-rose-50,
+          .app-dark .bg-rose-50\\/70,
+          .app-dark .bg-red-50 {
+            background-color: rgba(244, 63, 94, 0.14) !important;
+          }
+          .app-dark .bg-blue-50,
+          .app-dark .bg-blue-50\\/70,
+          .app-dark .bg-sky-50 {
+            background-color: rgba(59, 130, 246, 0.15) !important;
+          }
+          .app-dark .bg-amber-50,
+          .app-dark .bg-amber-50\\/70,
+          .app-dark .bg-yellow-50 {
+            background-color: rgba(245, 158, 11, 0.15) !important;
+          }
+          .app-dark .bg-purple-50,
+          .app-dark .bg-purple-50\\/70,
+          .app-dark .bg-indigo-50,
+          .app-dark .bg-indigo-50\\/70 {
+            background-color: rgba(139, 92, 246, 0.16) !important;
+          }
+          .app-dark .border-emerald-100,
+          .app-dark .border-emerald-200,
+          .app-dark .border-emerald-200\\/70 {
+            border-color: rgba(16, 185, 129, 0.35) !important;
+          }
+          .app-dark .border-rose-100,
+          .app-dark .border-rose-200,
+          .app-dark .border-red-100,
+          .app-dark .border-red-200 {
+            border-color: rgba(244, 63, 94, 0.35) !important;
+          }
+          .app-dark .border-blue-100,
+          .app-dark .border-blue-200 {
+            border-color: rgba(59, 130, 246, 0.35) !important;
+          }
+          .app-dark .border-amber-100,
+          .app-dark .border-amber-200 {
+            border-color: rgba(245, 158, 11, 0.35) !important;
+          }
+          .app-dark .border-purple-200,
+          .app-dark .border-purple-200\\/70,
+          .app-dark .border-indigo-200 {
+            border-color: rgba(139, 92, 246, 0.35) !important;
+          }
+          .app-dark .text-emerald-700,
+          .app-dark .text-emerald-800 {
+            color: #34D399 !important;
+          }
+          .app-dark .text-rose-600,
+          .app-dark .text-rose-700,
+          .app-dark .text-red-600,
+          .app-dark .text-red-700 {
+            color: #FB7185 !important;
+          }
+          .app-dark .text-blue-700,
+          .app-dark .text-blue-800 {
+            color: #60A5FA !important;
+          }
+          .app-dark .text-amber-700,
+          .app-dark .text-amber-800 {
+            color: #FBBF24 !important;
+          }
+          .app-dark .text-purple-700,
+          .app-dark .text-purple-800,
+          .app-dark .text-indigo-700 {
+            color: #C084FC !important;
+          }
+          .app-dark input,
+          .app-dark select,
+          .app-dark textarea {
+            background-color: #0F172A !important;
+            color: #F1F5F9 !important;
+            border-color: #334155 !important;
+          }
+          .app-dark input::placeholder,
+          .app-dark textarea::placeholder {
+            color: #64748B !important;
+          }
+          .app-dark option {
+            background-color: #0F172A;
+            color: #F1F5F9;
+          }
+        `}</style>
+      )}
       {/* 1. 상단 공통 헤더 & 부부 명의 필터 (신형 미니멀 핀테크 스타일) */}
       <header className="bg-white/85 backdrop-blur-xl border-b border-slate-200/60 sticky top-0 z-30">
         <div className="max-w-lg mx-auto px-4 pt-3.5 pb-3 flex flex-col gap-3">
-          <div className="flex justify-between items-center">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-2xl bg-[#191F28] text-white flex items-center justify-center font-black text-xs shadow-sm">
+          <div className="flex justify-between items-center gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-2xl bg-[#191F28] text-white flex items-center justify-center font-black text-xs shadow-sm shrink-0">
                 <Home size={15} className="text-emerald-400" />
               </div>
-              <div className="flex flex-col">
+              <div className="flex flex-col min-w-0">
                 <h1 className="text-[15px] font-black text-[#191F28] tracking-tight leading-tight">
                   우리 집 가계부
                 </h1>
@@ -3880,13 +4331,28 @@ ${bulkSmsText.trim()}
                 </span>
               </div>
             </div>
-            <button
-              onClick={() => setActiveTab('settings')}
-              className="text-[11px] px-2.5 py-1 bg-[#F2F4F6] text-slate-600 font-bold rounded-full flex items-center gap-1.5 hover:bg-slate-200/70 transition"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-              {syncStatus}
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setDarkMode((prev) => !prev)}
+                aria-label={darkMode ? '라이트모드로 전환' : '다크모드로 전환'}
+                title={darkMode ? '라이트모드' : '다크모드'}
+                className="w-7 h-7 rounded-full bg-[#F2F4F6] text-slate-600 flex items-center justify-center hover:bg-slate-200/70 transition"
+              >
+                {darkMode ? (
+                  <Sun size={14} className="text-amber-400" />
+                ) : (
+                  <Moon size={14} />
+                )}
+              </button>
+              <button
+                onClick={() => setActiveTab('settings')}
+                className="text-[11px] px-2.5 py-1 bg-[#F2F4F6] text-slate-600 font-bold rounded-full flex items-center gap-1.5 hover:bg-slate-200/70 transition"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                {syncStatus}
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-4 bg-[#F2F4F6] p-1 rounded-2xl text-xs font-bold">
@@ -6626,8 +7092,19 @@ ${bulkSmsText.trim()}
                 />
                 <button
                   onClick={() => {
-                    setRoomCode(tempRoomCode);
-                    alert(`공유 코드가 [${tempRoomCode}]로 변경되었습니다!`);
+                    const nextCode = String(tempRoomCode || '').trim();
+                    if (!nextCode) {
+                      alert('공유 코드를 입력해 주세요.');
+                      return;
+                    }
+                    if (nextCode === roomCode) {
+                      alert(`이미 [${nextCode}] 공유방을 사용 중이에요.`);
+                      return;
+                    }
+                    setRoomCode(nextCode);
+                    alert(
+                      `공유 코드가 [${nextCode}]로 변경되었습니다.\n이전 방 데이터는 그대로 안전하게 보관되며, [${nextCode}]의 고유 데이터를 불러옵니다.`
+                    );
                   }}
                   className="bg-slate-900 text-white hover:bg-slate-800 transition px-4 py-2 rounded-xl text-xs font-bold"
                 >
