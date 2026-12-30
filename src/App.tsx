@@ -118,6 +118,103 @@ function parseCommaNumber(val) {
   return digits ? Number(digits) : 0;
 }
 
+// 소수점 허용 콤마 포맷 및 파싱 (달러 단가·소수점 수량용)
+function formatDecimalCommaNumber(val, maxDecimals = 2) {
+  const raw = String(val ?? '').replace(/,/g, '').replace(/[^0-9.]/g, '');
+  if (!raw) return '';
+  const dotIdx = raw.indexOf('.');
+  if (dotIdx === -1) {
+    const intPart = raw.replace(/^0+(?=\d)/, '');
+    return intPart ? Number(intPart).toLocaleString('en-US') : '';
+  }
+  const intRaw = raw.slice(0, dotIdx).replace(/^0+(?=\d)/, '');
+  const decRaw = raw.slice(dotIdx + 1).replace(/\./g, '').slice(0, maxDecimals);
+  const intFormatted = intRaw ? Number(intRaw).toLocaleString('en-US') : '0';
+  return `${intFormatted}.${decRaw}`;
+}
+
+function parseDecimalNumber(val) {
+  const cleaned = String(val ?? '').replace(/,/g, '').replace(/[^0-9.]/g, '');
+  if (!cleaned) return 0;
+  const parts = cleaned.split('.');
+  const normalized =
+    parts.length > 1 ? `${parts[0]}.${parts.slice(1).join('')}` : parts[0];
+  const n = Number(normalized);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// 미국 주식·ETF 판별, 달러 포맷 및 원화 환산 공통 헬퍼
+const KNOWN_US_TICKER_SET = new Set([
+  'QQQM', 'QQQ', 'SPYM', 'SPLG', 'VOO', 'SPY', 'IVV', 'SCHD',
+  'VTI', 'VT', 'SOXX', 'SOXL', 'TQQQ', 'JEPI', 'JEPQ', 'DIA',
+  'IWM', 'SCHG', 'SGOV', 'TLT', 'NVDA', 'AAPL', 'MSFT', 'TSLA',
+  'AMZN', 'GOOGL', 'GOOG', 'META', 'AVGO', 'BRK.B',
+]);
+
+function isUsdStock(st) {
+  if (!st) return false;
+  const cur = String(st.currency || '').toUpperCase();
+  if (cur === 'USD') return true;
+  if (cur === 'KRW') return false;
+  const codeUp = String(st.code || '').trim().toUpperCase();
+  const nameUp = String(st.name || '').trim().toUpperCase();
+  if (KNOWN_US_TICKER_SET.has(codeUp) || KNOWN_US_TICKER_SET.has(nameUp)) {
+    return true;
+  }
+  if (
+    st.reutersCode &&
+    /[A-Z]/i.test(String(st.reutersCode)) &&
+    !/^\d{6}$/.test(codeUp)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function formatUsd(val) {
+  const n = Number(val || 0);
+  const sign = n < 0 ? '-' : '';
+  return `${sign}$${Math.abs(n).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function formatStockUnitPrice(price, st) {
+  const n = Number(price || 0);
+  if (isUsdStock(st)) return formatUsd(n);
+  return `${Math.round(n).toLocaleString('ko-KR')}원`;
+}
+
+function formatStockSignedAmount(amount, st) {
+  const n = Number(amount || 0);
+  if (isUsdStock(st)) {
+    return `${n >= 0 ? '+' : '-'}$${Math.abs(n).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+  return `${n >= 0 ? '+' : ''}${Math.round(n).toLocaleString('ko-KR')}원`;
+}
+
+function getStockFxRate(st, usdKrwRate) {
+  if (!isUsdStock(st)) return 1;
+  const r = Number(usdKrwRate || 0);
+  return r > 500 && r < 3000 ? r : 1350;
+}
+
+function getStockEvalKrw(st, usdKrwRate) {
+  const shares = Number(st?.shares || 0);
+  const curP = Number(st?.currentPrice || st?.avgPrice || 0);
+  return Math.round(shares * curP * getStockFxRate(st, usdKrwRate));
+}
+
+function getStockCostKrw(st, usdKrwRate) {
+  const shares = Number(st?.shares || 0);
+  const avgP = Number(st?.avgPrice || st?.currentPrice || 0);
+  return Math.round(shares * avgP * getStockFxRate(st, usdKrwRate));
+}
+
 // 급여일 기준 월간 주기 범위 계산 공통 헬퍼 (예: 21일 ~ 다음 달 20일)
 function getPaydayCycleRange(year, month, resetDay = 21) {
   const fmt = (d) =>
@@ -672,11 +769,66 @@ export default function App() {
   const [loanModal, setLoanModal] = useState({ open: false, item: null });
   const [reModal, setReModal] = useState({ open: false, item: null });
   const [stockModal, setStockModal] = useState({ open: false, item: null });
+  const [stockModalCurrency, setStockModalCurrency] = useState('KRW');
   const [bulkPriceModal, setBulkPriceModal] = useState(false);
+  const [bulkPriceDrafts, setBulkPriceDrafts] = useState({});
 
-  // 주식 실시간 시세 연동 상태
+  // 주식 실시간 시세 및 원/달러 환율 연동 상태
   const [isStockSyncing, setIsStockSyncing] = useState(false);
   const [lastStockSyncTime, setLastStockSyncTime] = useState('');
+  const [usdKrwRate, setUsdKrwRate] = useState(() => {
+    const saved = Number(localStorage.getItem('lastUsdKrwRate') || 0);
+    return saved > 500 && saved < 3000 ? saved : 1350;
+  });
+
+  useEffect(() => {
+    if (stockModal.open) {
+      setStockModalCurrency(isUsdStock(stockModal.item) ? 'USD' : 'KRW');
+    }
+  }, [stockModal.open, stockModal.item]);
+
+  useEffect(() => {
+    if (bulkPriceModal) {
+      const drafts = {};
+      stocks.forEach((st) => {
+        drafts[st.id] = isUsdStock(st)
+          ? st.currentPrice
+            ? formatDecimalCommaNumber(st.currentPrice, 2)
+            : ''
+          : st.currentPrice
+          ? Number(st.currentPrice).toLocaleString('ko-KR')
+          : '';
+      });
+      setBulkPriceDrafts(drafts);
+    }
+  }, [bulkPriceModal]);
+
+  // 앱 로드 시 실시간 원/달러 환율 최신화 (읽기 전용 조회, DB 쓰기 없음)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const isFileProtocol =
+          typeof window !== 'undefined' && window.location?.protocol === 'file:';
+        const apiUrl = isFileProtocol
+          ? 'https://my-accountbook-chi.vercel.app/api/stock'
+          : '/api/stock';
+        const res = await fetch(apiUrl, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (!cancelled && data?.usdKrw > 500 && data?.usdKrw < 3000) {
+            setUsdKrwRate(data.usdKrw);
+            localStorage.setItem('lastUsdKrwRate', String(data.usdKrw));
+          }
+        }
+      } catch (e) {
+        // 환율 조회 실패 시 저장된 최신 환율 유지
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // 바텀시트 제스처 드래그 상태
   const [sheetTranslateY, setSheetTranslateY] = useState(0);
@@ -713,7 +865,11 @@ export default function App() {
     if (stocks.length > 0 && !stocks.some((s) => String(s.id) === String(calcStockId))) {
       setCalcStockId(stocks[0].id);
       if (!addPrice && stocks[0].currentPrice) {
-        setAddPrice(formatCommaNumber(stocks[0].currentPrice));
+        setAddPrice(
+          isUsdStock(stocks[0])
+            ? formatDecimalCommaNumber(stocks[0].currentPrice, 2)
+            : formatCommaNumber(stocks[0].currentPrice)
+        );
       }
     }
   }, [stocks, calcStockId]);
@@ -1076,17 +1232,23 @@ export default function App() {
         ? stocks
             .map((s) => {
               const curP = s.currentPrice || s.avgPrice || 0;
-              const evalAmt = (s.shares || 0) * curP;
-              const costAmt = (s.shares || 0) * (s.avgPrice || curP);
+              const isUsd = isUsdStock(s);
+              const fx = getStockFxRate(s, usdKrwRate);
+              const evalRaw = (s.shares || 0) * curP;
+              const evalKrw = Math.round(evalRaw * fx);
+              const costKrw = Math.round((s.shares || 0) * (s.avgPrice || curP) * fx);
               const totalPct =
-                costAmt > 0 ? (((evalAmt - costAmt) / costAmt) * 100).toFixed(1) : '0.0';
+                costKrw > 0 ? (((evalKrw - costKrw) / costKrw) * 100).toFixed(1) : '0.0';
               const prevP = getStockPrevPrice(s);
-              const momAmt = prevP ? (curP - prevP) * (s.shares || 0) : null;
-              return `[${s.owner}] ${s.name}: ${s.shares}주 · 평가 ${evalAmt.toLocaleString()}원 (총수익 ${
+              const momAmtKrw = prevP ? Math.round((curP - prevP) * (s.shares || 0) * fx) : null;
+              const evalLabel = isUsd
+                ? `${formatUsd(evalRaw)}(약 ${evalKrw.toLocaleString()}원)`
+                : `${evalKrw.toLocaleString()}원`;
+              return `[${s.owner}] ${s.name}: ${s.shares}주 · 평가 ${evalLabel} (총수익 ${
                 Number(totalPct) >= 0 ? '+' : ''
               }${totalPct}%${
-                momAmt !== null
-                  ? `, 전월비 ${momAmt >= 0 ? '+' : ''}${Math.round(momAmt / 10000).toLocaleString()}만원`
+                momAmtKrw !== null
+                  ? `, 전월비 ${momAmtKrw >= 0 ? '+' : ''}${Math.round(momAmtKrw / 10000).toLocaleString()}만원`
                   : ''
               })`;
             })
@@ -1277,6 +1439,7 @@ ${question}
     '타이거미국나스닥100': '133690',
     'ace미국s&p500': '360200',
     'ace미국나스닥100': '367380',
+    'ace미국배당다우존스': '402970',
     'tiger미국배당다우존스': '458730',
     '타이거미국배당다우존스': '458730',
     'sol미국배당다우존스': '446720',
@@ -1315,21 +1478,68 @@ ${question}
 
   const fetchSingleStockPriceFallback = async (stock) => {
     const normName = normalizeStockName(stock.name);
-    let code = KNOWN_STOCK_CODES[normName] || '';
+    const preferUs = isUsdStock(stock);
+    let code = !preferUs ? KNOWN_STOCK_CODES[normName] || '' : '';
+    let usReuters = stock.reutersCode || '';
+    let usTicker = '';
 
-    if (!code && stock.name) {
+    const rawNameTrim = String(stock.name || '').trim();
+    const rawCodeTrim = String(stock.code || '').trim();
+
+    if (!code && !usReuters) {
       try {
-        const q = stock.name.replace(/TR$/i, '').trim();
+        const searchQ =
+          preferUs && rawCodeTrim && rawCodeTrim !== '-'
+            ? rawCodeTrim.toUpperCase()
+            : rawNameTrim.replace(/TR$/i, '').trim();
+        const qUpper = searchQ.toUpperCase();
+        const queryText = qUpper === 'SPLG' ? 'SPYM' : searchQ;
         const searchUrl = `https://ac.stock.naver.com/ac?q=${encodeURIComponent(
-          q
+          queryText
         )}&target=stock,etf,index`;
         const searchData = await fetchJsonWithProxy(searchUrl);
-        const firstItem = searchData?.items?.[0];
-        if (firstItem?.code) {
-          code = firstItem.code;
+        const items = (searchData?.items || []).filter((it) => it && it.category !== 'index');
+        const exactUs = items.find(
+          (it) =>
+            it.nationCode === 'USA' &&
+            String(it.code || '').toUpperCase() === queryText.toUpperCase()
+        );
+        const chosen = exactUs || (preferUs ? items.find((it) => it.nationCode === 'USA') : items[0]);
+        if (chosen) {
+          if (chosen.nationCode === 'USA') {
+            usReuters = chosen.reutersCode || chosen.code;
+            usTicker = String(chosen.code || '').toUpperCase();
+          } else if (chosen.code) {
+            code = chosen.code;
+          }
         }
       } catch (e) {
         console.warn('종목코드 자동검색 실패:', stock.name);
+      }
+    }
+
+    if (usReuters) {
+      for (const kind of ['stock', 'etf']) {
+        try {
+          const usUrl = `https://api.stock.naver.com/${kind}/${encodeURIComponent(usReuters)}/basic`;
+          const basicData = await fetchJsonWithProxy(usUrl);
+          const rawPrice =
+            basicData?.overMarketPriceInfo?.overMarketStatus === 'OPEN' &&
+            basicData?.overMarketPriceInfo?.overPrice
+              ? basicData.overMarketPriceInfo.overPrice
+              : basicData?.closePrice || basicData?.nowVal;
+          if (rawPrice) {
+            const parsed = Number(String(rawPrice).replace(/,/g, ''));
+            if (!isNaN(parsed) && parsed > 0) {
+              return {
+                price: Number(parsed.toFixed(2)),
+                code: String(basicData?.symbolCode || usTicker || usReuters.replace(/\.[A-Z]+$/, '')).toUpperCase(),
+                reutersCode: basicData?.reutersCode || usReuters,
+                currency: basicData?.currencyType?.code || 'USD',
+              };
+            }
+          }
+        } catch (e) {}
       }
     }
 
@@ -1353,7 +1563,7 @@ ${question}
         if (rawPrice) {
           const parsed = Number(String(rawPrice).replace(/,/g, ''));
           if (!isNaN(parsed) && parsed > 0) {
-            return { price: parsed, code };
+            return { price: parsed, code, currency: 'KRW' };
           }
         }
       } catch (e) {
@@ -1371,14 +1581,11 @@ ${question}
       let updatedCount = 0;
       let serverResults = null;
 
-      // 1순위: 자체 Vercel 서버 API (/api/stock)로 0.2초 만에 전 종목 실시간 조회 (로컬 프리뷰는 배포 서버 직결!)
+      // 1순위: 자체 서버 API (/api/stock)로 국내·미국 전 종목 + 원/달러 환율 일괄 조회
       try {
-        const isLocalEnv =
-          typeof window !== 'undefined' &&
-          (window.location?.protocol === 'file:' ||
-            window.location?.hostname === 'localhost' ||
-            window.location?.hostname === '127.0.0.1');
-        const stockApiUrl = isLocalEnv
+        const isFileProtocol =
+          typeof window !== 'undefined' && window.location?.protocol === 'file:';
+        const stockApiUrl = isFileProtocol
           ? 'https://my-accountbook-chi.vercel.app/api/stock'
           : '/api/stock';
         const res = await fetch(stockApiUrl, {
@@ -1389,11 +1596,17 @@ ${question}
               id: s.id,
               name: s.name,
               code: s.code,
+              currency: s.currency || (isUsdStock(s) ? 'USD' : ''),
+              reutersCode: s.reutersCode || '',
             })),
           }),
         });
         if (res.ok) {
           const data = await res.json();
+          if (data?.usdKrw > 500 && data?.usdKrw < 3000) {
+            setUsdKrwRate(data.usdKrw);
+            localStorage.setItem('lastUsdKrwRate', String(data.usdKrw));
+          }
           if (data?.ok && data?.results) {
             serverResults = data.results;
           }
@@ -1413,6 +1626,9 @@ ${question}
               currentPrice: fromServer.price,
               prevMonthPrice: fromServer.prevMonthPrice || st.prevMonthPrice || null,
               code: fromServer.code || st.code || '-',
+              currency:
+                fromServer.currency || st.currency || (isUsdStock(st) ? 'USD' : 'KRW'),
+              reutersCode: fromServer.reutersCode || st.reutersCode || '',
             };
           }
 
@@ -1423,6 +1639,9 @@ ${question}
               ...st,
               currentPrice: fallback.price,
               code: fallback.code || st.code || '-',
+              currency:
+                fallback.currency || st.currency || (isUsdStock(st) ? 'USD' : 'KRW'),
+              reutersCode: fallback.reutersCode || st.reutersCode || '',
             };
           }
 
@@ -1442,17 +1661,17 @@ ${question}
       if (!silent) {
         if (updatedCount === targetList.length) {
           alert(
-            `전 종목(${updatedCount}개) 네이버 실시간 현재가가 즉시 반영되었습니다!`
+            `전 종목(${updatedCount}개) 실시간 현재가가 즉시 반영되었습니다!`
           );
         } else if (updatedCount > 0) {
           alert(
             `${updatedCount}개 종목 반영 완료!\n(미반영 종목: ${failedNames.join(
               ', '
-            )} - 종목명이나 6자리 종목코드를 확인해주세요)`
+            )} - 종목명이나 종목코드·티커를 확인해 주세요)`
           );
         } else {
           alert(
-            '시세를 불러오지 못했습니다. 종목명이나 6자리 종목코드(예: 000660)를 확인해 주세요.'
+            '시세를 불러오지 못했습니다. 종목명이나 종목코드·티커를 확인해 주세요.'
           );
         }
       }
@@ -2360,11 +2579,11 @@ ${bulkSmsText.trim()}
   const totalRealEstate = filteredRealEstates.reduce((a, b) => a + b.amount, 0);
   const totalLoanAmt = filteredLoans.reduce((a, b) => a + b.amount, 0);
   const totalStockEval = filteredStocks.reduce(
-    (a, b) => a + b.shares * b.currentPrice,
+    (a, b) => a + getStockEvalKrw(b, usdKrwRate),
     0
   );
   const totalStockCost = filteredStocks.reduce(
-    (a, b) => a + b.shares * b.avgPrice,
+    (a, b) => a + getStockCostKrw(b, usdKrwRate),
     0
   );
   const totalStockProfit = totalStockEval - totalStockCost;
@@ -2418,15 +2637,16 @@ ${bulkSmsText.trim()}
       ? Math.ceil((targetAsset - netWorth) / monthlySavingEst)
       : null;
 
-  // 금융자산(주식·ETF) 전월 대비 증감 및 등락률 계산 (네이버 실시간 공식 전월 종가 기반)
+  // 금융자산(주식·ETF) 전월 대비 증감 및 등락률 계산 (네이버 실시간 공식 전월 종가 + 달러 환율 반영)
   const stockMonthDiff = useMemo(() => {
     return stocks.reduce((acc, st) => {
       const prevPrice = getStockPrevPrice(st);
       if (!prevPrice || !st.currentPrice) return acc;
-      const diff = (st.currentPrice - prevPrice) * (st.shares || 0);
+      const fx = getStockFxRate(st, usdKrwRate);
+      const diff = (st.currentPrice - prevPrice) * (st.shares || 0) * fx;
       return acc + diff;
     }, 0);
-  }, [stocks]);
+  }, [stocks, usdKrwRate]);
 
   const stockMonthDiffRate = useMemo(() => {
     let totalPrevEval = 0;
@@ -2434,12 +2654,13 @@ ${bulkSmsText.trim()}
     stocks.forEach((st) => {
       const prevPrice = getStockPrevPrice(st);
       if (prevPrice && st.currentPrice && (st.shares || 0) > 0) {
-        totalPrevEval += prevPrice * st.shares;
-        totalCurrentEval += st.currentPrice * st.shares;
+        const fx = getStockFxRate(st, usdKrwRate);
+        totalPrevEval += prevPrice * st.shares * fx;
+        totalCurrentEval += st.currentPrice * st.shares * fx;
       }
     });
     return totalPrevEval > 0 ? ((totalCurrentEval - totalPrevEval) / totalPrevEval) * 100 : 0;
-  }, [stocks]);
+  }, [stocks, usdKrwRate]);
 
   // 최근 6개월 순자산 변동 추이 (저장된 월별 실제 스냅샷 최우선 반영 · 미기록 달만 추정치 보조)
   const netWorthTrend = useMemo(() => {
@@ -2490,7 +2711,7 @@ ${bulkSmsText.trim()}
     const fullRealEstate = realEstates.reduce((a, b) => a + Number(b.amount || 0), 0);
     const fullLoan = loans.reduce((a, b) => a + Number(b.amount || 0), 0);
     const fullStock = stocks.reduce(
-      (a, b) => a + Number(b.shares || 0) * Number(b.currentPrice || b.avgPrice || 0),
+      (a, b) => a + getStockEvalKrw(b, usdKrwRate),
       0
     );
     const fullNetWorth = fullCash + fullRealEstate + fullStock - fullLoan;
@@ -2849,7 +3070,7 @@ ${bulkSmsText.trim()}
     });
     stocks.forEach((s) => {
       if (ownerTotals[s.owner] !== undefined) {
-        ownerTotals[s.owner] += (s.shares || 0) * (s.currentPrice || 0);
+        ownerTotals[s.owner] += getStockEvalKrw(s, usdKrwRate);
       }
     });
     const allOwnerGross =
@@ -2876,7 +3097,7 @@ ${bulkSmsText.trim()}
     ];
 
     return { grossTotal, slices, ownerShares, allOwnerGross };
-  }, [totalRealEstate, totalStockEval, totalCash, accounts, realEstates, stocks]);
+  }, [totalRealEstate, totalStockEval, totalCash, accounts, realEstates, stocks, usdKrwRate]);
 
   // --- [신규 5] 대출 금리 실시간 연동 + 아내/남편 좌우 분리 월급루틴 + 카드값 정산 + Extra 트래커 ---
   const getEffectiveFixedAmount = (fx) => {
@@ -3872,9 +4093,15 @@ ${bulkSmsText.trim()}
         return;
       }
       const curP = matched.currentPrice || matched.avgPrice || 1;
-      const estShares = Math.max(1, Math.floor(tx.amount / curP));
+      const isUsd = isUsdStock(matched);
+      const unitKrw = curP * getStockFxRate(matched, usdKrwRate);
+      const estShares = isUsd
+        ? Number(Math.max(0.01, tx.amount / unitKrw).toFixed(2))
+        : Math.max(1, Math.floor(tx.amount / curP));
       setCalcStockId(matched.id);
-      setAddPrice(formatCommaNumber(curP));
+      setAddPrice(
+        isUsd ? formatDecimalCommaNumber(curP, 2) : formatCommaNumber(curP)
+      );
       setAddShares(String(estShares));
       setPendingAssetTxId(tx.id);
       setReflectModal({ open: false, tx: null, mode: 'stock', targetId: '' });
@@ -4035,6 +4262,7 @@ ${bulkSmsText.trim()}
     const form = new FormData(e.target);
     const nameStr = String(form.get('name') || '').trim();
     const inputCode = String(form.get('code') || '').trim();
+    const currency = stockModalCurrency === 'USD' ? 'USD' : 'KRW';
     const normName = normalizeStockName(nameStr);
     const nameChanged =
       stockModal.item &&
@@ -4043,19 +4271,34 @@ ${bulkSmsText.trim()}
       stockModal.item && inputCode === String(stockModal.item.code || '');
 
     const autoCode =
-      KNOWN_STOCK_CODES[normName] ||
-      (!nameChanged || !codeUnchangedFromOld ? inputCode : '') ||
+      (currency === 'KRW' ? KNOWN_STOCK_CODES[normName] : '') ||
+      (!nameChanged || !codeUnchangedFromOld ? inputCode.toUpperCase() : '') ||
       '-';
 
     const isEditingExisting = Boolean(stockModal.item?.id);
+    const parsedShares = parseDecimalNumber(form.get('shares'));
+    const parsedAvg =
+      currency === 'USD'
+        ? parseDecimalNumber(form.get('avgPrice'))
+        : parseCommaNumber(form.get('avgPrice'));
+    const parsedCurrent =
+      currency === 'USD'
+        ? parseDecimalNumber(form.get('currentPrice'))
+        : parseCommaNumber(form.get('currentPrice'));
+
     const item = {
       id: stockModal.item?.id || Date.now(),
       owner: form.get('owner'),
       name: nameStr,
       code: autoCode,
-      shares: Number(form.get('shares')),
-      avgPrice: parseCommaNumber(form.get('avgPrice')),
-      currentPrice: parseCommaNumber(form.get('currentPrice')),
+      currency,
+      reutersCode:
+        !nameChanged && codeUnchangedFromOld ? stockModal.item?.reutersCode || '' : '',
+      prevMonthPrice:
+        !nameChanged && codeUnchangedFromOld ? stockModal.item?.prevMonthPrice || null : null,
+      shares: parsedShares,
+      avgPrice: parsedAvg,
+      currentPrice: parsedCurrent || parsedAvg,
     };
     const updated = isEditingExisting
       ? stocks.map((s) => (s.id === item.id ? item : s))
@@ -4087,19 +4330,23 @@ ${bulkSmsText.trim()}
   // 평단가 계산기 대상 종목 및 포트폴리오 실제 반영 핸들러
   const targetCalcStock =
     stocks.find((s) => s.id === Number(calcStockId)) || stocks[0];
-  const parsedAddShares = Number(addShares || 0);
-  const parsedAddPrice = parseCommaNumber(addPrice);
+  const isCalcStockUsd = isUsdStock(targetCalcStock);
+  const parsedAddShares = parseDecimalNumber(addShares);
+  const parsedAddPrice = isCalcStockUsd
+    ? parseDecimalNumber(addPrice)
+    : parseCommaNumber(addPrice);
   const newTotalShares = targetCalcStock
-    ? targetCalcStock.shares + parsedAddShares
+    ? Number((Number(targetCalcStock.shares || 0) + parsedAddShares).toFixed(4))
     : 0;
-  const newAvgPrice =
+  const rawNewAvgPrice =
     targetCalcStock && newTotalShares > 0
-      ? Math.round(
-          (targetCalcStock.shares * targetCalcStock.avgPrice +
-            parsedAddShares * parsedAddPrice) /
-            newTotalShares
-        )
+      ? (Number(targetCalcStock.shares || 0) * Number(targetCalcStock.avgPrice || 0) +
+          parsedAddShares * parsedAddPrice) /
+        newTotalShares
       : 0;
+  const newAvgPrice = isCalcStockUsd
+    ? Number(rawNewAvgPrice.toFixed(2))
+    : Math.round(rawNewAvgPrice);
 
   const handleApplyAddBuyToPortfolio = () => {
     if (!targetCalcStock) return;
@@ -4128,7 +4375,7 @@ ${bulkSmsText.trim()}
       syncToCloud({ stocks: updated });
     }
     alert(
-      `[${targetCalcStock.name}] 추가 매수(${parsedAddShares.toLocaleString()}주 · ${parsedAddPrice.toLocaleString()}원)가 포트폴리오에 반영되었습니다!\n• 변경 후 보유수량: ${newTotalShares.toLocaleString()}주\n• 변경 후 평단가: ${newAvgPrice.toLocaleString()}원`
+      `[${targetCalcStock.name}] 추가 매수(${parsedAddShares.toLocaleString()}주 · ${formatStockUnitPrice(parsedAddPrice, targetCalcStock)})가 포트폴리오에 반영되었습니다!\n• 변경 후 보유수량: ${newTotalShares.toLocaleString()}주\n• 변경 후 평단가: ${formatStockUnitPrice(newAvgPrice, targetCalcStock)}`
     );
   };
 
@@ -6554,8 +6801,7 @@ ${bulkSmsText.trim()}
                   <span className="text-sm font-extrabold text-white">
                     {Math.round(
                       stocks.reduce(
-                        (acc, s) =>
-                          acc + (s.shares || 0) * (s.currentPrice || s.avgPrice || 0),
+                        (acc, s) => acc + getStockEvalKrw(s, usdKrwRate),
                         0
                       ) / 10000
                     ).toLocaleString()}
@@ -6567,12 +6813,15 @@ ${bulkSmsText.trim()}
               {isStockDetailOpen && (
                 <div className="mt-1 pt-3 border-t border-white/10 flex flex-col gap-2">
                   {stocks.map((st) => {
+                    const isUsd = isUsdStock(st);
                     const prevPrice = getStockPrevPrice(st);
                     const hasPrev = typeof prevPrice === 'number' && prevPrice > 0;
-                    const diff =
+                    const diffRaw =
                       hasPrev && st.currentPrice
                         ? (st.currentPrice - prevPrice) * (st.shares || 0)
                         : null;
+                    const diffKrw =
+                      diffRaw !== null ? diffRaw * getStockFxRate(st, usdKrwRate) : null;
                     const rate =
                       hasPrev && st.currentPrice
                         ? ((st.currentPrice - prevPrice) / prevPrice) * 100
@@ -6583,30 +6832,45 @@ ${bulkSmsText.trim()}
                         className="flex justify-between items-center text-xs bg-white/5 px-3 py-2.5 rounded-2xl"
                       >
                         <div>
-                          <span className="font-bold text-white block">{st.name}</span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-bold text-white">{st.name}</span>
+                            {isUsd && (
+                              <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">
+                                USD
+                              </span>
+                            )}
+                          </div>
                           <span className="text-[10px] text-slate-400 font-medium">
-                            {st.shares}주 {hasPrev ? `· 전월 ${prevPrice.toLocaleString()}원` : ''}
+                            {st.shares}주{' '}
+                            {hasPrev
+                              ? `· 전월 ${formatStockUnitPrice(prevPrice, st)}`
+                              : ''}
                           </span>
                         </div>
                         <div className="text-right">
-                          {hasPrev && diff !== null ? (
+                          {hasPrev && diffRaw !== null ? (
                             <>
                               <span
                                 className={`font-black text-xs block ${
-                                  diff >= 0 ? 'text-emerald-400' : 'text-blue-400'
+                                  diffRaw >= 0 ? 'text-emerald-400' : 'text-blue-400'
                                 }`}
                               >
-                                {diff >= 0 ? '+' : ''}
-                                {(diff / 10000).toFixed(1)}만원 ({rate >= 0 ? '+' : ''}
+                                {isUsd
+                                  ? `${formatStockSignedAmount(diffRaw, st)}`
+                                  : `${diffKrw >= 0 ? '+' : ''}${(diffKrw / 10000).toFixed(1)}만원`}{' '}
+                                ({rate >= 0 ? '+' : ''}
                                 {rate.toFixed(1)}%)
                               </span>
                               <span className="text-[10px] text-slate-400">
-                                현재 {st.currentPrice?.toLocaleString()}원
+                                현재 {formatStockUnitPrice(st.currentPrice, st)}
                               </span>
                             </>
                           ) : (
                             <span className="text-[11px] text-slate-300 font-medium">
-                              현재 {st.currentPrice ? `${st.currentPrice.toLocaleString()}원` : '-'}
+                              현재{' '}
+                              {st.currentPrice
+                                ? formatStockUnitPrice(st.currentPrice, st)
+                                : '-'}
                             </span>
                           )}
                         </div>
@@ -6879,7 +7143,7 @@ ${bulkSmsText.trim()}
             <div className="bg-white rounded-[26px] p-5 shadow-[0_2px_16px_rgba(15,23,42,0.04)] flex flex-col gap-3.5">
               <div className="flex justify-between items-start gap-2">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-sm font-black text-[#191F28] flex items-center gap-2">
                       <span className="w-6 h-6 rounded-lg bg-slate-900 text-emerald-400 flex items-center justify-center">
                         <TrendingUp size={13} />
@@ -6889,6 +7153,11 @@ ${bulkSmsText.trim()}
                     {lastStockSyncTime && (
                       <span className="text-[10px] bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded font-bold">
                         {lastStockSyncTime}
+                      </span>
+                    )}
+                    {stocks.some((s) => isUsdStock(s)) && (
+                      <span className="text-[10px] bg-sky-50 text-sky-700 px-1.5 py-0.5 rounded font-bold">
+                        $1 = {Math.round(usdKrwRate).toLocaleString()}원
                       </span>
                     )}
                   </div>
@@ -6932,21 +7201,28 @@ ${bulkSmsText.trim()}
 
               <div className="flex flex-col gap-2">
                 {filteredStocks.map((st) => {
-                  const evalAmt = st.shares * st.currentPrice;
-                  const costAmt = st.shares * st.avgPrice;
-                  const profit = evalAmt - costAmt;
-                  const rate = costAmt > 0 ? (profit / costAmt) * 100 : 0;
+                  const isUsd = isUsdStock(st);
+                  const evalRaw = (st.shares || 0) * (st.currentPrice || 0);
+                  const costRaw = (st.shares || 0) * (st.avgPrice || 0);
+                  const profitRaw = evalRaw - costRaw;
+                  const rate = costRaw > 0 ? (profitRaw / costRaw) * 100 : 0;
+                  const evalKrw = getStockEvalKrw(st, usdKrwRate);
                   return (
                     <div
                       key={st.id}
-                      className="p-3 bg-[#f8fbfa] rounded-xl border border-gray-100 flex justify-between items-center"
+                      className="p-3 bg-[#f8fbfa] rounded-xl border border-gray-100 flex justify-between items-center gap-2"
                     >
-                      <div className="flex flex-col">
-                        <div className="flex items-center gap-1.5">
+                      <div className="flex flex-col min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-emerald-700">
                             {st.owner}
                           </span>
-                          <span className="text-xs font-extrabold text-gray-900">
+                          {isUsd && (
+                            <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-sky-100 text-sky-700">
+                              USD
+                            </span>
+                          )}
+                          <span className="text-xs font-extrabold text-gray-900 truncate">
                             {st.name}
                           </span>
                           {st.code && st.code !== '-' && (
@@ -6957,26 +7233,33 @@ ${bulkSmsText.trim()}
                         </div>
                         <span className="text-[11px] text-gray-500 mt-0.5">
                           보유 {st.shares}주 · 평단{' '}
-                          {st.avgPrice.toLocaleString()}원 · 현재가{' '}
+                          {formatStockUnitPrice(st.avgPrice, st)} · 현재가{' '}
                           <b className="text-gray-800">
-                            {st.currentPrice.toLocaleString()}원
+                            {formatStockUnitPrice(st.currentPrice, st)}
                           </b>
                         </span>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 shrink-0">
                         <div className="text-right">
                           <span className="text-xs font-black text-gray-900 block">
-                            {evalAmt.toLocaleString()}원
+                            {isUsd
+                              ? formatUsd(evalRaw)
+                              : `${Math.round(evalRaw).toLocaleString()}원`}
                           </span>
                           <span
-                            className={`text-[11px] font-extrabold ${
-                              profit >= 0 ? 'text-red-500' : 'text-blue-500'
+                            className={`text-[11px] font-extrabold block ${
+                              profitRaw >= 0 ? 'text-red-500' : 'text-blue-500'
                             }`}
                           >
-                            {profit >= 0 ? '+' : ''}
-                            {profit.toLocaleString()}원 ({rate >= 0 ? '+' : ''}
+                            {formatStockSignedAmount(profitRaw, st)} (
+                            {rate >= 0 ? '+' : ''}
                             {rate.toFixed(2)}%)
                           </span>
+                          {isUsd && (
+                            <span className="text-[10px] text-gray-400 font-semibold block">
+                              ≈ {evalKrw.toLocaleString()}원
+                            </span>
+                          )}
                         </div>
                         <button
                           onClick={() =>
@@ -7017,17 +7300,32 @@ ${bulkSmsText.trim()}
                   <div className="grid grid-cols-3 gap-2 text-xs">
                     <select
                       value={calcStockId}
-                      onChange={(e) => setCalcStockId(e.target.value)}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setCalcStockId(nextId);
+                        const nextSt = stocks.find(
+                          (s) => String(s.id) === String(nextId)
+                        );
+                        if (nextSt?.currentPrice) {
+                          setAddPrice(
+                            isUsdStock(nextSt)
+                              ? formatDecimalCommaNumber(nextSt.currentPrice, 2)
+                              : formatCommaNumber(nextSt.currentPrice)
+                          );
+                        }
+                      }}
                       className="bg-white rounded-lg px-2 py-1.5 font-bold border border-gray-200"
                     >
                       {stocks.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.name}
+                          {isUsdStock(s) ? ' ($)' : ''}
                         </option>
                       ))}
                     </select>
                     <input
                       type="number"
+                      step="any"
                       value={addShares}
                       onChange={(e) => setAddShares(e.target.value)}
                       placeholder="추가 수량"
@@ -7035,10 +7333,20 @@ ${bulkSmsText.trim()}
                     />
                     <input
                       type="text"
-                      inputMode="numeric"
-                      value={formatCommaNumber(addPrice)}
-                      onChange={(e) => setAddPrice(formatCommaNumber(e.target.value))}
-                      placeholder="매수 단가"
+                      inputMode={isCalcStockUsd ? 'decimal' : 'numeric'}
+                      value={
+                        isCalcStockUsd
+                          ? formatDecimalCommaNumber(addPrice, 2)
+                          : formatCommaNumber(addPrice)
+                      }
+                      onChange={(e) =>
+                        setAddPrice(
+                          isCalcStockUsd
+                            ? formatDecimalCommaNumber(e.target.value, 2)
+                            : formatCommaNumber(e.target.value)
+                        )
+                      }
+                      placeholder={isCalcStockUsd ? '매수 단가 ($)' : '매수 단가 (원)'}
                       className="bg-white rounded-lg px-2 py-1.5 font-bold border border-gray-200 text-right"
                     />
                   </div>
@@ -7047,11 +7355,17 @@ ${bulkSmsText.trim()}
                       <div className="text-xs text-gray-700 font-medium flex justify-between items-center bg-white/80 px-3 py-2 rounded-lg">
                         <span>
                           기존 평단:{' '}
-                          <b>{targetCalcStock.avgPrice.toLocaleString()}원</b> (
-                          {targetCalcStock.shares}주)
+                          <b>
+                            {formatStockUnitPrice(
+                              targetCalcStock.avgPrice,
+                              targetCalcStock
+                            )}
+                          </b>{' '}
+                          ({targetCalcStock.shares}주)
                         </span>
                         <span className="text-emerald-700 font-black">
-                          ➔ 예상 평단: {newAvgPrice.toLocaleString()}원 (총{' '}
+                          ➔ 예상 평단:{' '}
+                          {formatStockUnitPrice(newAvgPrice, targetCalcStock)} (총{' '}
                           {newTotalShares}주)
                         </span>
                       </div>
@@ -8434,10 +8748,11 @@ ${bulkSmsText.trim()}
         </div>
       )}
 
-      {/* 5) 주식/ETF 개별 수정/추가 모달 (종목코드 입력 지원) */}
+      {/* 5) 주식/ETF 개별 수정/추가 모달 (국내 6자리 코드 & 미국 티커·달러 지원) */}
       {stockModal.open && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <form
+            key={stockModal.item?.id || 'new'}
             onSubmit={saveStock}
             className="bg-white rounded-2xl p-5 w-full max-w-sm flex flex-col gap-3 shadow-xl text-xs"
           >
@@ -8452,6 +8767,30 @@ ${bulkSmsText.trim()}
                 <X size={18} />
               </button>
             </div>
+            <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setStockModalCurrency('KRW')}
+                className={`py-1.5 rounded-lg font-extrabold transition ${
+                  stockModalCurrency === 'KRW'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-500'
+                }`}
+              >
+                국내 · 원화 (₩)
+              </button>
+              <button
+                type="button"
+                onClick={() => setStockModalCurrency('USD')}
+                className={`py-1.5 rounded-lg font-extrabold transition ${
+                  stockModalCurrency === 'USD'
+                    ? 'bg-white text-sky-700 shadow-sm'
+                    : 'text-slate-500'
+                }`}
+              >
+                미국 · 달러 ($)
+              </button>
+            </div>
             <select
               name="owner"
               defaultValue={stockModal.item?.owner || '공동'}
@@ -8464,7 +8803,19 @@ ${bulkSmsText.trim()}
             <input
               name="name"
               defaultValue={stockModal.item?.name || ''}
-              placeholder="종목명 (예: 삼성전자, TIGER 미국S&P500)"
+              onBlur={(e) => {
+                if (!stockModal.item?.id) {
+                  const val = e.target.value.trim().toUpperCase();
+                  if (KNOWN_US_TICKER_SET.has(val)) {
+                    setStockModalCurrency('USD');
+                  }
+                }
+              }}
+              placeholder={
+                stockModalCurrency === 'USD'
+                  ? '미국 종목명 또는 티커 (QQQM, SPYM, VOO)'
+                  : '종목명 (삼성전자, TIGER 미국S&P500)'
+              }
               className="border rounded-xl px-3 py-2 font-bold"
               required
             />
@@ -8475,46 +8826,69 @@ ${bulkSmsText.trim()}
                   ? stockModal.item.code
                   : ''
               }
-              placeholder="종목코드 6자리 (선택, 비워두면 이름으로 자동검색)"
+              placeholder={
+                stockModalCurrency === 'USD'
+                  ? '미국 티커 (선택, 비워두면 이름으로 자동검색)'
+                  : '종목코드 6자리 (선택, 비워두면 이름으로 자동검색)'
+              }
               className="border rounded-xl px-3 py-2 font-bold"
             />
             <input
               name="shares"
               type="number"
+              step="any"
               defaultValue={stockModal.item?.shares || ''}
-              placeholder="보유 수량 (주)"
+              placeholder="보유 수량 (소수점 입력 가능)"
               className="border rounded-xl px-3 py-2 font-bold"
               required
             />
             <input
               name="avgPrice"
               type="text"
-              inputMode="numeric"
+              inputMode={stockModalCurrency === 'USD' ? 'decimal' : 'numeric'}
               defaultValue={
                 stockModal.item?.avgPrice
-                  ? Number(stockModal.item.avgPrice).toLocaleString('ko-KR')
+                  ? stockModalCurrency === 'USD'
+                    ? formatDecimalCommaNumber(stockModal.item.avgPrice, 2)
+                    : Number(stockModal.item.avgPrice).toLocaleString('ko-KR')
                   : ''
               }
               onInput={(e) => {
-                e.target.value = formatCommaNumber(e.target.value);
+                e.target.value =
+                  stockModalCurrency === 'USD'
+                    ? formatDecimalCommaNumber(e.target.value, 2)
+                    : formatCommaNumber(e.target.value);
               }}
-              placeholder="매수 평단가 (원)"
+              placeholder={
+                stockModalCurrency === 'USD'
+                  ? '매수 평단가 (달러 $, 소수점 입력 가능)'
+                  : '매수 평단가 (원)'
+              }
               className="border rounded-xl px-3 py-2 font-bold"
               required
             />
             <input
               name="currentPrice"
               type="text"
-              inputMode="numeric"
+              inputMode={stockModalCurrency === 'USD' ? 'decimal' : 'numeric'}
               defaultValue={
                 stockModal.item?.currentPrice
-                  ? Number(stockModal.item.currentPrice).toLocaleString('ko-KR')
+                  ? stockModalCurrency === 'USD'
+                    ? formatDecimalCommaNumber(stockModal.item.currentPrice, 2)
+                    : Number(stockModal.item.currentPrice).toLocaleString('ko-KR')
                   : ''
               }
               onInput={(e) => {
-                e.target.value = formatCommaNumber(e.target.value);
+                e.target.value =
+                  stockModalCurrency === 'USD'
+                    ? formatDecimalCommaNumber(e.target.value, 2)
+                    : formatCommaNumber(e.target.value);
               }}
-              placeholder="현재가 (원, 저장 후 실시간 시세연동 가능)"
+              placeholder={
+                stockModalCurrency === 'USD'
+                  ? '현재가 (달러 $, 저장 후 실시간 자동갱신)'
+                  : '현재가 (원, 저장 후 실시간 시세연동 가능)'
+              }
               className="border rounded-xl px-3 py-2 font-bold"
               required
             />
@@ -8540,34 +8914,58 @@ ${bulkSmsText.trim()}
                 <X size={18} />
               </button>
             </div>
-            {stocks.map((st) => (
-              <div
-                key={st.id}
-                className="flex justify-between items-center gap-2"
-              >
-                <span className="font-bold text-gray-800">{st.name}</span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={st.currentPrice ? Number(st.currentPrice).toLocaleString('ko-KR') : ''}
-                  onChange={(e) => {
-                    const updated = stocks.map((s) =>
-                      s.id === st.id
-                        ? { ...s, currentPrice: parseCommaNumber(e.target.value) }
-                        : s
-                    );
-                    setStocks(updated);
-                    syncToCloud({ stocks: updated });
-                  }}
-                  className="border rounded-lg px-2.5 py-1.5 w-32 font-extrabold text-right"
-                />
-              </div>
-            ))}
+            {stocks.map((st) => {
+              const isUsd = isUsdStock(st);
+              return (
+                <div
+                  key={st.id}
+                  className="flex justify-between items-center gap-2"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="font-bold text-gray-800 truncate">
+                      {st.name}
+                    </span>
+                    {isUsd && (
+                      <span className="text-[9px] font-extrabold px-1 py-0.5 rounded bg-sky-100 text-sky-700 shrink-0">
+                        $
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    inputMode={isUsd ? 'decimal' : 'numeric'}
+                    value={bulkPriceDrafts[st.id] ?? ''}
+                    onChange={(e) => {
+                      const nextVal = isUsd
+                        ? formatDecimalCommaNumber(e.target.value, 2)
+                        : formatCommaNumber(e.target.value);
+                      setBulkPriceDrafts((prev) => ({
+                        ...prev,
+                        [st.id]: nextVal,
+                      }));
+                    }}
+                    className="border rounded-lg px-2.5 py-1.5 w-32 font-extrabold text-right"
+                  />
+                </div>
+              );
+            })}
             <button
-              onClick={() => setBulkPriceModal(false)}
+              onClick={() => {
+                const updated = stocks.map((s) => {
+                  const rawDraft = bulkPriceDrafts[s.id];
+                  if (rawDraft === undefined) return s;
+                  const parsed = isUsdStock(s)
+                    ? parseDecimalNumber(rawDraft)
+                    : parseCommaNumber(rawDraft);
+                  return { ...s, currentPrice: parsed };
+                });
+                setStocks(updated);
+                syncToCloud({ stocks: updated });
+                setBulkPriceModal(false);
+              }}
               className="bg-slate-900 text-white hover:bg-slate-800 transition py-2.5 rounded-xl font-extrabold mt-1"
             >
-              완료
+              저장
             </button>
           </div>
         </div>
@@ -8654,7 +9052,7 @@ ${bulkSmsText.trim()}
                   >
                     {stocks.map((s) => (
                       <option key={s.id} value={String(s.id)}>
-                        [{s.owner}] {s.name} ({s.shares}주 · 현재 {(s.currentPrice || s.avgPrice || 0).toLocaleString()}원)
+                        [{s.owner}] {s.name} ({s.shares}주 · 현재 {formatStockUnitPrice(s.currentPrice || s.avgPrice || 0, s)})
                       </option>
                     ))}
                   </select>
